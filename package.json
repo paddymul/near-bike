@@ -16,6 +16,8 @@
     "typescript": "^5.9.3"
   },
   "devDependencies": {
-    "vitest": "^4.0.18"
+    "@cloudflare/workers-types": "^4.20260131.0",
+    "vitest": "^4.0.18",
+    "wrangler": "^4.61.1"
   }
 }

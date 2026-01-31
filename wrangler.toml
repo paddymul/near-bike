@@ -1,0 +1,15 @@
+name = "closest-bike"
+main = "worker/index.ts"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# KV namespace for caching scraped data
+[[kv_namespaces]]
+binding = "GBFS_KV"
+id = "placeholder-production-id"
+preview_id = "placeholder-preview-id"
+
+[triggers]
+# Cron: refresh systems catalog daily at 03:00 UTC
+# Uncomment when deploying:
+# crons = ["0 3 * * *"]

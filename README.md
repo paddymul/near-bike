@@ -86,6 +86,53 @@ npx tsx src/scripts/fetch-station.ts "Citi Bike"         # once: get stations + 
 npx tsx src/scripts/fetch-availability.ts "Citi Bike"    # repeat: refresh availability
 ```
 
+## Cloudflare Worker
+
+The same library functions are exposed as a Cloudflare Worker with KV caching.
+
+### Local dev
+
+```bash
+# Requires Node >= 20
+npx wrangler dev --port 8787
+```
+
+### Routes
+
+| Route | Description |
+|---|---|
+| `GET /systems` | Return cached systems catalog from KV |
+| `GET /systems/refresh` | Re-fetch systems.csv from GitHub, store in KV |
+| `GET /station/:system_id` | Fetch full station data (cached 24h in KV) |
+| `GET /availability/:system_id` | Refresh just availability using cached discovery |
+
+### Example
+
+```bash
+# Seed the catalog
+curl http://localhost:8787/systems/refresh
+
+# Fetch Dublin stations (caches in KV)
+curl http://localhost:8787/station/dublin
+
+# Refresh just availability (fast — skips discovery)
+curl http://localhost:8787/availability/dublin
+```
+
+### Cron
+
+The worker includes a `scheduled` handler that refreshes the systems catalog. Uncomment the cron trigger in `wrangler.toml` to enable it.
+
+### Deploy
+
+```bash
+# Create the KV namespace
+npx wrangler kv namespace create GBFS_KV
+
+# Update wrangler.toml with the real namespace IDs, then:
+npx wrangler deploy
+```
+
 ## Tests
 
 ```bash
@@ -93,7 +140,7 @@ pnpm test            # single run
 pnpm test:watch      # watch mode
 ```
 
-Tests use small fixture files in `src/test/fixtures/` with mock `fetch` — no network calls.
+Tests use small fixture files in `src/test/fixtures/` with mock `fetch` — no network calls. Worker tests use a mock KV implementation.
 
 ## Project structure
 
@@ -114,6 +161,11 @@ src/
     fetch-systems-catalog.test.ts
     fetch-station-data.test.ts
     fetch-availability.test.ts
+worker/
+  index.ts                               # Cloudflare Worker (routes + cron)
+  index.test.ts                          # Worker tests with mock KV
+  tsconfig.json                          # Worker-specific TS config
+wrangler.toml                            # Wrangler configuration
 data/                                    # Fetched data (gitignored)
 ```
 
