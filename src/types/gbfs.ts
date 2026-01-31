@@ -113,3 +113,13 @@ export interface SystemStationData {
   free_bike_status: FreeBikeStatusResponse | null;
   errors: string[];
 }
+
+// ── Availability-only output ────────────────────────────────────────
+
+export interface SystemAvailabilityData {
+  system: GbfsSystem;
+  fetched_at: string;
+  station_status: StationStatusResponse | null;
+  free_bike_status: FreeBikeStatusResponse | null;
+  errors: string[];
+}

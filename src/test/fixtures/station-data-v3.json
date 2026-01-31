@@ -1,0 +1,31 @@
+{
+  "system": {
+    "country_code": "IE",
+    "name": "Test Dublin",
+    "location": "Dublin",
+    "system_id": "test_dublin",
+    "url": "https://example.com",
+    "auto_discovery_url": "https://example.com/v3/gbfs.json",
+    "supported_versions": ["3.0"],
+    "auth_info_url": null,
+    "auth_type": null,
+    "auth_param_name": null
+  },
+  "fetched_at": "2026-01-01T00:00:00.000Z",
+  "discovery": {
+    "last_updated": "2026-01-01T00:00:00Z",
+    "ttl": 3600,
+    "version": "3.0",
+    "data": {
+      "feeds": [
+        { "name": "station_information", "url": "https://example.com/v3/station_information.json" },
+        { "name": "station_status", "url": "https://example.com/v3/station_status.json" },
+        { "name": "vehicle_status", "url": "https://example.com/v3/vehicle_status.json" }
+      ]
+    }
+  },
+  "station_information": null,
+  "station_status": null,
+  "free_bike_status": null,
+  "errors": []
+}

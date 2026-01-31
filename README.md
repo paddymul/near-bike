@@ -12,7 +12,7 @@ pnpm install
 
 ## Scripts
 
-### Fetch the systems catalog
+### 1. Fetch the systems catalog
 
 Downloads the master list of all GBFS systems from [MobilityData/gbfs/systems.csv](https://github.com/MobilityData/gbfs/blob/master/systems.csv) and writes it to `data/systems.json`.
 
@@ -32,9 +32,9 @@ Fetching GBFS systems catalog…
     ...
 ```
 
-### Fetch station data for a system
+### 2. Fetch station data for a system
 
-Reads `data/systems.json`, resolves a system's auto-discovery endpoint, and fetches its station/vehicle data.
+Reads `data/systems.json`, resolves a system's auto-discovery endpoint, and fetches its station/vehicle data. This includes static info (locations, capacity) and a snapshot of current availability.
 
 ```bash
 # Search for systems
@@ -57,6 +57,35 @@ Output is written to `data/stations/<system_id>.json` and includes:
 - `station_status` — real-time availability per station
 - `free_bike_status` — dockless vehicle locations (lat/lon)
 
+### 3. Refresh availability for a system
+
+Re-fetches **only** the real-time availability feeds (`station_status` + `free_bike_status`/`vehicle_status`) using the cached discovery URLs from a previous `fetch-station` run. Much faster than a full fetch since it skips discovery and station_information.
+
+```bash
+# List systems that have been fetched
+npx tsx src/scripts/fetch-availability.ts --list
+npx tsx src/scripts/fetch-availability.ts --list "dub"
+
+# Refresh by system_id
+npx tsx src/scripts/fetch-availability.ts dublin
+
+# Refresh by name
+npx tsx src/scripts/fetch-availability.ts "Citi Bike"
+
+# Refresh by index
+npx tsx src/scripts/fetch-availability.ts 0
+```
+
+Output is written to `data/availability/<system_id>.json`.
+
+### Typical workflow
+
+```bash
+pnpm fetch-systems                                       # once: get all 1,200+ systems
+npx tsx src/scripts/fetch-station.ts "Citi Bike"         # once: get stations + first snapshot
+npx tsx src/scripts/fetch-availability.ts "Citi Bike"    # repeat: refresh availability
+```
+
 ## Tests
 
 ```bash
@@ -72,15 +101,19 @@ Tests use small fixture files in `src/test/fixtures/` with mock `fetch` — no n
 src/
   types/gbfs.ts                          # TypeScript types for GBFS feeds
   lib/
+    gbfs-fetch.ts                        # Shared fetch helpers (fetchJson, findFeedUrl)
     fetch-systems-catalog.ts             # Pure fn: systems.csv → SystemsCatalog
     fetch-station-data.ts                # Pure fn: system → station/vehicle data
+    fetch-availability.ts                # Pure fn: cached discovery → fresh availability
   scripts/
     fetch-systems.ts                     # CLI: fetches catalog → data/systems.json
     fetch-station.ts                     # CLI: fetches station data → data/stations/
+    fetch-availability.ts                # CLI: refreshes availability → data/availability/
   test/
     fixtures/                            # Small example JSON/CSV for tests
     fetch-systems-catalog.test.ts
     fetch-station-data.test.ts
+    fetch-availability.test.ts
 data/                                    # Fetched data (gitignored)
 ```
 
@@ -95,9 +128,16 @@ The library functions in `src/lib/` are pure — they take an optional `fetch` p
 ### How GBFS discovery works
 
 ```
-systems.csv ──→ gbfs.json ──→ station_information.json
-(master list)   (per system)   station_status.json
-                               free_bike_status.json
+systems.csv ──→ gbfs.json ──→ station_information.json   (static, fetch once)
+(master list)   (per system)   station_status.json        (real-time, refresh)
+                               free_bike_status.json      (real-time, refresh)
 ```
 
 The scraper handles both GBFS v2.x (feeds nested under language keys like `data.en.feeds`) and v3.0 (flat `data.feeds` array), and the v3 rename of `free_bike_status` → `vehicle_status`.
+
+### Two-phase fetch design
+
+1. **`fetch-station-data`** — full fetch: discovery → resolve all feed URLs → fetch station_information + station_status + free_bike_status. Caches the discovery response in the output file.
+2. **`fetch-availability`** — lightweight refresh: reads cached discovery → fetches only station_status + free_bike_status/vehicle_status. Skips the discovery round-trip entirely.
+
+This separation means you can poll availability every few minutes without redundantly re-fetching static station info or re-doing discovery.

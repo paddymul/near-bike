@@ -5,6 +5,7 @@
   "scripts": {
     "fetch-systems": "tsx src/scripts/fetch-systems.ts",
     "fetch-station": "tsx src/scripts/fetch-station.ts",
+    "fetch-availability": "tsx src/scripts/fetch-availability.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },

@@ -1,0 +1,33 @@
+{
+  "system": {
+    "country_code": "US",
+    "name": "Test Bikes",
+    "location": "Testville",
+    "system_id": "test_bikes",
+    "url": "https://example.com",
+    "auto_discovery_url": "https://example.com/gbfs.json",
+    "supported_versions": ["2.3"],
+    "auth_info_url": null,
+    "auth_type": null,
+    "auth_param_name": null
+  },
+  "fetched_at": "2026-01-01T00:00:00.000Z",
+  "discovery": {
+    "last_updated": 1700000000,
+    "ttl": 60,
+    "version": "2.3",
+    "data": {
+      "en": {
+        "feeds": [
+          { "name": "station_information", "url": "https://example.com/v2/en/station_information.json" },
+          { "name": "station_status", "url": "https://example.com/v2/en/station_status.json" },
+          { "name": "free_bike_status", "url": "https://example.com/v2/en/free_bike_status.json" }
+        ]
+      }
+    }
+  },
+  "station_information": null,
+  "station_status": null,
+  "free_bike_status": null,
+  "errors": []
+}
