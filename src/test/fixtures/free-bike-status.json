@@ -1,0 +1,39 @@
+{
+  "last_updated": 1700000000,
+  "ttl": 60,
+  "version": "2.2",
+  "data": {
+    "bikes": [
+      {
+        "bike_id": "bike-a1b2c3",
+        "lat": 48.8566,
+        "lon": 2.3522,
+        "is_reserved": false,
+        "is_disabled": false,
+        "vehicle_type_id": "e-scooter",
+        "current_range_meters": 25000,
+        "last_reported": 1700000000
+      },
+      {
+        "bike_id": "bike-d4e5f6",
+        "lat": 48.8606,
+        "lon": 2.3376,
+        "is_reserved": true,
+        "is_disabled": false,
+        "vehicle_type_id": "e-bike",
+        "current_range_meters": 40000,
+        "last_reported": 1699999900
+      },
+      {
+        "bike_id": "bike-g7h8i9",
+        "lat": 48.8530,
+        "lon": 2.3499,
+        "is_reserved": false,
+        "is_disabled": true,
+        "vehicle_type_id": "e-scooter",
+        "current_range_meters": 0,
+        "last_reported": 1699998000
+      }
+    ]
+  }
+}

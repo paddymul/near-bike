@@ -1,0 +1,40 @@
+{
+  "last_updated": 1700000000,
+  "ttl": 60,
+  "version": "2.3",
+  "data": {
+    "stations": [
+      {
+        "station_id": "station-001",
+        "num_bikes_available": 12,
+        "num_docks_available": 18,
+        "is_installed": true,
+        "is_renting": true,
+        "is_returning": true,
+        "last_reported": 1700000000
+      },
+      {
+        "station_id": "station-002",
+        "num_bikes_available": 0,
+        "num_docks_available": 45,
+        "is_installed": true,
+        "is_renting": false,
+        "is_returning": true,
+        "last_reported": 1699999800
+      },
+      {
+        "station_id": "station-003",
+        "num_bikes_available": 35,
+        "num_docks_available": 25,
+        "is_installed": true,
+        "is_renting": true,
+        "is_returning": true,
+        "last_reported": 1700000000,
+        "vehicle_types_available": [
+          { "vehicle_type_id": "regular_bike", "count": 30 },
+          { "vehicle_type_id": "ebike", "count": 5 }
+        ]
+      }
+    ]
+  }
+}
