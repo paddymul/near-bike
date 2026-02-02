@@ -8,6 +8,11 @@
     "fetch-availability": "tsx src/scripts/fetch-availability.ts",
     "build-tiles": "tsx src/scripts/build-tiles.ts",
     "query-nearest": "tsx src/scripts/query-nearest.ts",
+    "ingest": "tsx src/scripts/ingest.ts",
+    "ingest-init": "tsx src/scripts/ingest-init.ts",
+    "ingest-status": "tsx src/scripts/ingest-status.ts",
+    "compact": "tsx src/scripts/compact.ts",
+    "rebuild-index": "tsx src/scripts/rebuild-index.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
