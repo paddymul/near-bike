@@ -6,6 +6,8 @@
     "fetch-systems": "tsx src/scripts/fetch-systems.ts",
     "fetch-station": "tsx src/scripts/fetch-station.ts",
     "fetch-availability": "tsx src/scripts/fetch-availability.ts",
+    "build-tiles": "tsx src/scripts/build-tiles.ts",
+    "query-nearest": "tsx src/scripts/query-nearest.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },

@@ -86,6 +86,86 @@ npx tsx src/scripts/fetch-station.ts "Citi Bike"         # once: get stations + 
 npx tsx src/scripts/fetch-availability.ts "Citi Bike"    # repeat: refresh availability
 ```
 
+### 4. Build geo-index tiles
+
+Reads all fetched station data from `data/stations/*.json`, extracts every geo point (stations + free-floating vehicles), and builds a set of binary [kdbush](https://github.com/mourner/kdbush) tiles partitioned by [geohash](https://en.wikipedia.org/wiki/Geohash).
+
+```bash
+pnpm build-tiles
+```
+
+Output:
+- `data/tiles/manifest.json` — tile manifest (~80KB, lists every tile key + point count)
+- `data/tiles/<geohash>.bin` — one binary tile per geohash cell
+
+The tiling is adaptive:
+- Each geohash-4 cell (~40km) becomes one tile, unless it has more than 2,000 points
+- Dense cells (e.g. Paris, Milan, Zurich) are split into geohash-5 sub-cells (~5km)
+- Result: ~2,000 tiles covering 598K+ stations and vehicles worldwide
+
+#### Binary tile format
+
+Each `.bin` file is a self-contained blob:
+
+```
+┌──────────────────────────────────────────────┐
+│ HEADER (12 bytes)                            │
+│   magic: 0x4742 ("GB")        [2 bytes]      │
+│   version: 1                  [2 bytes]      │
+│   point_count: N              [4 bytes]      │
+│   metadata_offset: M          [4 bytes]      │
+├──────────────────────────────────────────────┤
+│ KDBUSH INDEX (variable)                      │
+│   Raw kdbush ArrayBuffer — zero-copy restore │
+│   with KDBush.from()                         │
+├──────────────────────────────────────────────┤
+│ METADATA (starts at byte M)                  │
+│   JSON array: [{ id, sys, name, cap? }, ...] │
+│   Same order as kdbush point indices         │
+└──────────────────────────────────────────────┘
+```
+
+### 5. Query nearest bikes
+
+Given a latitude and longitude, finds the closest bike stations and vehicles by loading the relevant tiles and running a kNN (k-nearest neighbors) query using [geokdbush](https://github.com/mourner/geokdbush) (haversine-aware).
+
+```bash
+# Find 5 nearest (default)
+pnpm query-nearest -- 48.8566 2.3522
+
+# Find 10 nearest
+pnpm query-nearest -- 48.8566 2.3522 --k 10
+```
+
+Output:
+
+```
+Querying nearest to (48.8566, 2.3522)…
+Loaded manifest: 2,000 tiles, 598,212 points
+Loading tiles: u09tv, u09ts, u09te, u09tu (4 tiles)
+
+  #  Distance  System         Name                          Type     Cap
+  1   0.08 km  velib-paris    Rue de Rivoli - Châtelet      station   34
+  2   0.12 km  dott-paris     (dockless)                    vehicle    —
+  3   0.15 km  velib-paris    Place du Châtelet             station   28
+  4   0.19 km  lime-paris     (dockless)                    vehicle    —
+  5   0.23 km  velib-paris    Quai de la Mégisserie         station   42
+```
+
+The query automatically:
+1. Resolves which tile(s) to load using the manifest
+2. Checks neighboring geohash cells to catch points near tile borders
+3. Merges results across tiles and sorts by haversine distance
+
+### Full workflow
+
+```bash
+pnpm fetch-systems                                       # once: get all 1,200+ systems
+npx tsx src/scripts/fetch-station.ts 0                   # fetch systems one by one (or batch)
+pnpm build-tiles                                         # build geo-index from all fetched data
+pnpm query-nearest -- 48.8566 2.3522                     # find nearest bikes to the Eiffel Tower
+```
+
 ## Cloudflare Worker
 
 The same library functions are exposed as a Cloudflare Worker with KV caching.
@@ -146,27 +226,38 @@ Tests use small fixture files in `src/test/fixtures/` with mock `fetch` — no n
 
 ```
 src/
-  types/gbfs.ts                          # TypeScript types for GBFS feeds
+  types/gbfs.ts                          # TypeScript types for GBFS feeds + geo-index
   lib/
     gbfs-fetch.ts                        # Shared fetch helpers (fetchJson, findFeedUrl)
     fetch-systems-catalog.ts             # Pure fn: systems.csv → SystemsCatalog
     fetch-station-data.ts                # Pure fn: system → station/vehicle data
     fetch-availability.ts                # Pure fn: cached discovery → fresh availability
+    geohash.ts                           # Pure fn: geohash encode/decode/neighbors
+    geo-tile.ts                          # Pure fn: tile building + binary serialization
+    geo-query.ts                         # Pure fn: kNN query with tile routing
   scripts/
     fetch-systems.ts                     # CLI: fetches catalog → data/systems.json
     fetch-station.ts                     # CLI: fetches station data → data/stations/
     fetch-availability.ts                # CLI: refreshes availability → data/availability/
+    build-tiles.ts                       # CLI: builds geo-index tiles → data/tiles/
+    query-nearest.ts                     # CLI: queries nearest bikes from tiles
   test/
     fixtures/                            # Small example JSON/CSV for tests
     fetch-systems-catalog.test.ts
     fetch-station-data.test.ts
     fetch-availability.test.ts
+    geohash.test.ts
+    geo-tile.test.ts
+    geo-query.test.ts
 worker/
   index.ts                               # Cloudflare Worker (routes + cron)
   index.test.ts                          # Worker tests with mock KV
   tsconfig.json                          # Worker-specific TS config
 wrangler.toml                            # Wrangler configuration
 data/                                    # Fetched data (gitignored)
+  stations/                              #   Per-system station data JSON files
+  availability/                          #   Per-system availability JSON files
+  tiles/                                 #   Geo-index tiles (manifest.json + *.bin)
 ```
 
 ## Architecture
@@ -193,3 +284,29 @@ The scraper handles both GBFS v2.x (feeds nested under language keys like `data.
 2. **`fetch-availability`** — lightweight refresh: reads cached discovery → fetches only station_status + free_bike_status/vehicle_status. Skips the discovery round-trip entirely.
 
 This separation means you can poll availability every few minutes without redundantly re-fetching static station info or re-doing discovery.
+
+### Geo-index architecture
+
+The geo-index is built from scraped station data and uses two key libraries:
+
+- **[kdbush](https://github.com/mourner/kdbush)** — static KD-tree for 2D points. 2× less memory than flatbush for point data. Serializes to/from `ArrayBuffer` with zero-copy `KDBush.from()` restore.
+- **[geokdbush](https://github.com/mourner/geokdbush)** — haversine-aware kNN queries on kdbush indexes. `around(index, lon, lat, k)` returns indices sorted by distance. ~0.025ms per query on 500K points.
+
+#### Tiling strategy
+
+Points are partitioned into geohash cells to keep individual tiles small and loadable independently:
+
+- **Geohash-4** (~40km cells) as the base granularity
+- Cells with >2,000 points are split to **geohash-5** (~5km cells)
+- A **manifest** maps every tile key to its point count, with `split: true` markers for subdivided cells
+
+This gives ~2,000 tiles total, each under 200KB. A query loads 2-5 tiles (1 manifest read + 1-4 tile reads), keeping the CPU budget under 5ms — well within Cloudflare Workers free tier limits.
+
+#### Query flow
+
+```
+lat,lon → geohash-4 → manifest lookup → resolve tile key(s) → load tile(s)
+       → KDBush.from(buffer) → geokdbush.around(index, lon, lat, k) → merge + sort → results
+```
+
+Neighbor tiles are automatically checked to catch points near cell borders.
