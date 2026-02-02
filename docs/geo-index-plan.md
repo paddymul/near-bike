@@ -1,191 +1,238 @@
-# Geo-Index Plan: Find Closest Bike Station
+# Geo-Index Plan v2: City Zones + Global Geohash
 
-## Data Reality (from analysis of 1,204 scraped systems)
+## Problem with v1
 
-| Metric | Value |
-|---|---|
-| Total stations | 211,685 |
-| Total free vehicles | 391,486 |
-| **Total indexed geo points** | **598,212** |
-| Distinct geohash-3 cells | 402 |
-| Distinct geohash-4 cells | 1,763 |
+The v1 adaptive geohash (gh4 base, split to gh5 if >2000) is insufficient:
+- 19 gh5 tiles still have >3,000 points (max: Milan 7,273, Paris 6,960)
+- Paris spans two gh4 cells (`u09t` + `u09w`) — boundary queries load 9+ tiles
+- `resolveTileKeys` has an O(n) manifest scan bug when neighbors are split
+- Root cause: dense cities have multiple overlapping operators (Paris: Dott 14.7K + Pony 3.6K)
 
-### Density hotspots (geohash-4)
+## Design: Hybrid City Zones + Geohash
 
-| Cell | Points | City |
-|---|---|---|
-| `u09t` | 19,527 | Paris (south) — Dott 12K, Lime 4K, Pony 2K, Vélib 859 |
-| `u0qj` | 18,202 | Zurich region — sharedmobility.ch 10K, Velospot 3K |
-| `u0nd` | 17,361 | Milan — Dott 15K, Bird 2K |
-| `u3bu` | 14,270 | Copenhagen — Dott 8K, Donkey Republic 5K |
-| `u09w` | 12,157 | Paris (north) — Dott 8K, Lime 2K |
-| `u151` | 11,222 | Brussels — Dott 7K, Bolt 2K |
+**Core idea**: "First figure out if the request is for one of those areas."
 
----
+1. **City zones** (~20-30 dense metros) get one big kdbush tile each
+2. **Global geohash** (existing gh4/gh5) handles everything else
+3. **Query routing**: check city bounding boxes first (trivial), fall back to geohash
 
-## Design Decisions
+### Why not replace geohash entirely?
 
-- **Include free vehicles**: Yes. All 598K points indexed (stations + dockless vehicles).
-- **Tile format**: Binary. Pre-built kdbush `ArrayBuffer` + compact metadata sidecar per tile.
-- **Index library**: `kdbush` (static KD-tree, 2x less memory than flatbush for points) + `geokdbush` (haversine-aware kNN queries).
+65% of tiles have <100 points. Geohash works perfectly for sparse areas. The problem is only in ~20-30 dense cities. A full rewrite to quadtree/S2/H3 would change everything for no benefit in the sparse case.
 
 ---
 
-## Tile Structure
+## City Zone Detection
 
-### Adaptive geohash tiling
+At **build time**, auto-detect city zones:
+1. Any gh4 cell with >2,000 points becomes a city zone candidate
+2. Adjacent oversized gh4 cells merge into one city (e.g., Paris = `u09t` + `u09w`)
+3. Compute padded bounding box from actual point cloud (+0.01° ~1km margin)
+4. Known city labels applied where possible; unlabeled zones get `city:auto:{gh4}`
 
-```
-geohash-4 cell has ≤ 2,000 points  →  use as single tile
-geohash-4 cell has > 2,000 points  →  split into geohash-5 sub-tiles
-```
+At **query time**:
+1. Iterate ~50 city bounding boxes (200 number comparisons — free)
+2. If inside a city bbox → load 1 city tile, done (2 KV reads total)
+3. If not → fall through to geohash logic (2-5 KV reads, same as today)
 
-Estimated result:
-- ~1,730 geohash-4 tiles (non-dense cells)
-- ~200-400 geohash-5 tiles (from splitting ~30 dense cells like Paris, Milan, Zurich)
-- **~2,000 total tiles**
+---
 
-### Per-tile binary format
-
-Each tile is stored as a single KV/file blob:
-
-```
-┌─────────────────────────────────────────────────┐
-│ HEADER (12 bytes)                               │
-│   magic: 0x4742 ("GB")           [2 bytes]      │
-│   version: 1                     [2 bytes]      │
-│   point_count: N                 [4 bytes]      │
-│   metadata_offset: M            [4 bytes]      │
-├─────────────────────────────────────────────────┤
-│ KDBUSH INDEX (variable)                         │
-│   Raw kdbush ArrayBuffer from index.data        │
-│   Size: kdbush internal (header + N×2×8 coords  │
-│         + tree nodes + indices)                  │
-│   ~16-20 bytes per point with Float64           │
-├─────────────────────────────────────────────────┤
-│ METADATA (variable, starts at metadata_offset)  │
-│   JSON array of station metadata                │
-│   [{ id, sys, name, cap? }, ...]                │
-│   Same ordering as kdbush — result index i      │
-│   maps to metadata[i]                           │
-└─────────────────────────────────────────────────┘
-```
-
-At query time:
-1. Read the blob (one KV read)
-2. Parse header → extract kdbush slice → `KDBush.from(buffer)` (zero-copy)
-3. Parse metadata JSON from `metadata_offset`
-4. `geokdbush.around(index, lon, lat, k)` → array of indices
-5. Map indices to metadata entries
-
-### Size estimates
-
-For a 2,000-point tile:
-- kdbush: ~40KB
-- metadata: ~140KB (JSON, ~70 bytes/point avg)
-- **Total: ~180KB** — under 200KB budget
-
-For p50 tile (26 points): ~2.5KB total — tiny.
-
-### Manifest
+## Revised Manifest (v2)
 
 ```json
 {
-  "version": 1,
-  "built_at": "2026-02-01T...",
-  "total_points": 598212,
-  "total_tiles": 2000,
+  "version": 2,
+  "built_at": "2026-02-02T...",
+  "total_points": 598237,
+  "total_tiles": 2250,
+  "cities": {
+    "city:paris": {
+      "label": "Paris",
+      "bbox": { "minLat": 48.80, "maxLat": 48.92, "minLon": 2.22, "maxLon": 2.47 },
+      "count": 31684,
+      "gh4Cells": ["u09t", "u09w"]
+    },
+    "city:milan": {
+      "label": "Milan",
+      "bbox": { "minLat": 45.40, "maxLat": 45.55, "minLon": 9.05, "maxLon": 9.30 },
+      "count": 17361,
+      "gh4Cells": ["u0nd"]
+    }
+  },
   "tiles": {
-    "u09t": { "split": true },
-    "u09t0": { "count": 450 },
-    "u09t1": { "count": 980 },
-    "u0qj": { "split": true },
-    "u14d":  { "count": 4803 },
-    "gc":    { "count": 52 },
-    ...
+    "dr5r": { "count": 1203 },
+    "gc": { "count": 52 },
+    "u14d": { "count": 4803, "children": ["u14d0", "u14d1", "u14d2"] }
   }
 }
 ```
 
-- ~2,000 entries × ~40 bytes = **~80KB** (just keys + counts, no system lists needed)
-- Split markers for geohash-4 cells that were split to geohash-5 (so query knows to drill down)
-- Stored in single KV key, cached at CF edge
+Key changes from v1:
+- **`cities` section** with bounding boxes, point counts, and absorbed gh4 cells
+- **`children` arrays** on remaining split tiles (fixes the O(n) scan bug)
+- **No more `split: true` markers** — replaced by `children` or city absorption
+- City-absorbed gh4 cells (and their gh5 children) removed from `tiles` entirely
 
-### Query Flow
+---
+
+## Query Flow
 
 ```
 GET /nearest?lat=48.86&lon=2.35&k=5
 
-1. Load manifest from KV                                    [1 KV read, edge-cached]
-2. Compute user's geohash-4: "u09t"
-3. Manifest lookup: "u09t" has split=true
-   → compute geohash-5: "u09tv"
-   → load tile "u09tv"                                     [1 KV read]
-4. Compute 8 neighbors of "u09tv" at geohash-5 precision
-5. Check which neighbors exist in manifest, load them       [0-3 KV reads]
-6. For each tile:
-   a. KDBush.from(buffer) — zero-copy
-   b. geokdbush.around(index, 2.35, 48.86, k) → indices
-   c. Map indices to metadata
-7. Merge results from all tiles, sort by haversine distance, take top k
-8. Return JSON
+Phase 1: City zone check
+  for each city in manifest.cities:
+    if lat/lon inside bbox → load tile "city:paris", query kdbush, return results
+    if near bbox edge (< 2km) → also load adjacent geohash tile for safety
 
-Total KV reads: 2-5 (1 manifest + 1-4 tiles)
-CPU budget: <5ms (kdbush.from is ~0, geokdbush.around is ~0.02ms, JSON.parse metadata ~1-2ms)
+Phase 2: Geohash fallback (only if no city match)
+  gh4 = encodeGeohash(lat, lon, 4)
+  if manifest.tiles[gh4].children → drill to gh5 + gh5 neighbors
+  else → use gh4 + gh4 neighbors
+  for each neighbor with children → use children array directly (no scan)
+  load tiles, query kdbush in each, merge + sort, return top k
 ```
+
+### KV reads per query
+
+| Scenario | Before | After |
+|---|---|---|
+| Paris (dense city) | 5-10 | 2 |
+| Milan (dense city) | 3-5 | 2 |
+| Rural France | 2-3 | 2-3 |
+| City bbox edge | N/A | 2-3 |
 
 ---
 
-## Update Strategy
+## Tile Format
 
-### Per-system incremental update
+**Unchanged.** The binary format (12-byte header + kdbush ArrayBuffer + JSON metadata) works for any tile size. A city tile is just a bigger tile with the same format.
 
-When a system is re-scraped (e.g., Dott Paris):
-
-1. Extract all geo points from the new scrape
-2. Compute which tile keys each point falls into
-3. For each affected tile:
-   a. Load existing tile blob from KV/file
-   b. Deserialize → kdbush points + metadata
-   c. Filter out all entries with `sys === "dott-paris"`
-   d. Add new entries
-   e. Rebuild kdbush + re-serialize
-   f. Write new tile blob
-4. Update manifest counts for affected tiles
-5. Write updated manifest
-
-**Cost**: Dott Paris touches ~6 tiles → 6 reads + 6 writes + 1 manifest write = **13 KV ops**. CF free tier allows 1,000 writes/day → can update ~70 systems/day.
-
-### Full rebuild
-
-Read all `data/stations/*.json` → assign all points → build all tiles. With ~2,000 tiles this is ~2,000 KV writes. Done rarely or batched across days for free tier.
+Largest city tile: Paris ~31K points ≈ 2.8 MB (well under 25 MB KV limit).
+kdbush query on 31K points: ~3ms (well within 10ms CPU budget).
 
 ---
 
 ## File Changes
 
-| File | Action |
-|---|---|
-| `package.json` | Add `kdbush`, `geokdbush` deps |
-| `src/types/gbfs.ts` | Add `StationPoint`, `TileManifest`, `NearestResult` types |
-| `src/lib/geohash.ts` | **New** — encode/decode/neighbors |
-| `src/lib/geo-tile.ts` | **New** — tile build/parse/serialize |
-| `src/lib/geo-query.ts` | **New** — kNN query with tile routing |
-| `src/scripts/build-tiles.ts` | **New** — CLI tile builder |
-| `src/scripts/query-nearest.ts` | **New** — CLI nearest query |
-| `src/test/geohash.test.ts` | **New** |
-| `src/test/geo-tile.test.ts` | **New** |
-| `src/test/geo-query.test.ts` | **New** |
+### New: `src/lib/city-zones.ts` (~120 lines)
+
+- `CITY_ZONE_SEEDS` — static list of known city → gh4 cell mappings
+- `detectCityZones(gh4Buckets, threshold)` — auto-detects zones from data, merges adjacent cells
+- `computeCityBbox(points, padding)` — padded bbox from point cloud
+- `findCityZone(lat, lon, manifest)` — query-time bbox containment check
+- `distanceToBboxEdge(lat, lon, bbox)` — for boundary expansion decisions
+
+### Modified: `src/types/gbfs.ts`
+
+- Add `CityManifestEntry` interface (label, bbox, count, gh4Cells)
+- Extend `TileManifest` with optional `cities` field and `children` on tile entries
+- Backward compatible: v1 manifests still work (no `cities` field)
+
+### Modified: `src/lib/geo-tile.ts`
+
+- `assignPointsToTiles` — new `cityZones` parameter; city-zone points separated out first, remainder goes through existing gh4/gh5 logic
+- `buildManifest` — produces v2 format with `cities` section and `children` arrays for remaining splits
+
+### Modified: `src/lib/geo-query.ts`
+
+- `queryNearest` — check city zones before geohash fallback
+- `resolveTileKeys` — use `children` arrays instead of O(n) scan; skip city-absorbed gh4 cells
+- New `resolveCityTile(lat, lon, manifest)` — returns city key or null
+
+### Modified: `src/scripts/build-tiles.ts`
+
+- Import city zone detection
+- After gh4 bucketing: identify city zones, build city tiles, build remaining geohash tiles
+- Produce v2 manifest
+- Print city zone summary in output
+
+### Modified: `worker/index.ts`
+
+- Add `/nearest?lat=&lon=&k=` route
+- Load manifest from KV, load tiles via KV, call `queryNearest`, return JSON
+
+### New tests: `src/test/city-zones.test.ts`
+
+- `detectCityZones` with synthetic data
+- `computeCityBbox` padding
+- `findCityZone` inside/outside/boundary
+- `distanceToBboxEdge` accuracy
+
+### Modified tests: `src/test/geo-query.test.ts`
+
+- Query in a city zone returns city tile results
+- Query outside cities falls back to geohash
+- Query near city boundary triggers expansion
+- v1 manifest (no cities) still works
+
+### Modified tests: `src/test/geo-tile.test.ts`
+
+- `assignPointsToTiles` with city zones separates points correctly
+- `buildManifest` produces v2 format with cities section
+
+---
+
+## What Stays the Same
+
+- `src/lib/geohash.ts` — unchanged, still used for global layer
+- `buildTile` / `parseTile` — unchanged, format is tile-key-agnostic
+- `kdbush` / `geokdbush` — unchanged
+- `loadTile` abstraction — unchanged, works with any string key
+- All existing ~103 tests — unchanged, should still pass
+- 1,705 normal gh4 tiles — unchanged
+
+---
+
+## Implementation Sequence (3 commits)
+
+### Commit 1: Tests + city-zones module
+
+1. Add `CityManifestEntry` type, extend `TileManifest` in `gbfs.ts`
+2. Create `src/lib/city-zones.ts`
+3. Create `src/test/city-zones.test.ts`
+4. Update `src/test/geo-query.test.ts` with city zone test cases
+5. Update `src/test/geo-tile.test.ts` with v2 manifest test cases
+
+### Commit 2: Implementation
+
+1. Modify `assignPointsToTiles` in `geo-tile.ts` for city zone separation
+2. Modify `buildManifest` in `geo-tile.ts` for v2 format
+3. Add `resolveCityTile` to `geo-query.ts`
+4. Update `queryNearest` and `resolveTileKeys` in `geo-query.ts`
+5. Update `build-tiles.ts` with city zone pipeline
+6. Run full build against real data, verify city zone detection
+
+### Commit 3: Worker /nearest route
+
+1. Add `/nearest` route to `worker/index.ts`
+2. KV key convention: `tile:{key}` (e.g., `tile:u09t`, `tile:city:paris`)
+3. Test with wrangler dev
 
 ---
 
 ## Verification
 
-1. `pnpm test` — all existing (43) + new tests pass
-2. `npx tsc --noEmit` — types clean for both src and worker
-3. Build tiles: `npx tsx src/scripts/build-tiles.ts` — builds ~2,700 tiles from scraped data
-4. Query Paris: `npx tsx src/scripts/query-nearest.ts 48.8566 2.3522` → returns nearby Dott/Vélib stations
-5. Query Dublin: `npx tsx src/scripts/query-nearest.ts 53.3498 -6.2603` → returns Dublinbikes stations
-6. Query Tokyo: `npx tsx src/scripts/query-nearest.ts 35.6762 139.6503` → returns docomo stations
-7. Query mid-ocean: `npx tsx src/scripts/query-nearest.ts 0 0` → returns empty or very distant results
-8. Query tile boundary: pick a point on a geohash-4 cell edge, verify neighbor tiles are checked
+1. `pnpm test` — all existing + new tests pass
+2. `npx tsc --noEmit` — types clean
+3. Build tiles: `npx tsx src/scripts/build-tiles.ts` — should show ~20-30 city zones detected
+4. Query Paris: `npx tsx src/scripts/query-nearest.ts 48.8566 2.3522` — should load `city:paris` tile (2 reads)
+5. Query rural: `npx tsx src/scripts/query-nearest.ts 47.0 3.0` — should use geohash tiles
+6. Query city edge: pick a point on Paris bbox boundary, verify boundary expansion works
+7. Compare results: same top-5 results as v1 for all test queries
+8. Tile count: ~2,200 geohash tiles + ~30 city tiles (down from 2,761 total)
+9. Manifest size: ~60-70 KB (down from 111 KB)
+
+---
+
+## Expected Results
+
+| Metric | v1 (current) | v2 (city zones) |
+|---|---|---|
+| Max tile points | 7,273 | ~31,684 (Paris city — fine for kdbush) |
+| Oversized gh5 tiles (>3K) | 19 | 0 |
+| KV reads for Paris | 5-10 | 2 |
+| KV reads for rural | 2-3 | 2-3 |
+| O(n) manifest scan | Yes | No (children arrays) |
+| Manifest size | 111 KB | ~65 KB |
+| Total tiles | 2,761 | ~2,230 |
