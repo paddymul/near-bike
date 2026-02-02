@@ -102,12 +102,17 @@ describe("assignPointsToTiles", () => {
 
   it("splits tiles that exceed the threshold into geohash-5", () => {
     const points = extractPoints(stationData);
-    // Set threshold to 5 so the Paris cell (9 points) gets split
+    // Set threshold to 5 so the u09t cell (8 points) gets split to gh5.
+    // paris-006 is in u09w (1 point) and stays at gh4.
     const tileMap = assignPointsToTiles(points, 5);
-    // With 9 points and threshold 5, the gh4 cell should be split to gh5
-    for (const key of tileMap.keys()) {
-      expect(key.length).toBe(5);
-    }
+    // The dense cell u09t should be split — its points appear at gh5 keys
+    const hasGh5 = [...tileMap.keys()].some((k) => k.length === 5);
+    expect(hasGh5).toBe(true);
+    // u09t itself should NOT be in the map (it was split)
+    expect(tileMap.has("u09t")).toBe(false);
+    // u09w (1 point) should still be at gh4
+    expect(tileMap.has("u09w")).toBe(true);
+    expect(tileMap.get("u09w")).toHaveLength(1);
     // Total points should still be 9
     let totalPoints = 0;
     for (const pts of tileMap.values()) {

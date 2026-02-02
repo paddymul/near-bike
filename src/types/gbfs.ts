@@ -123,3 +123,41 @@ export interface SystemAvailabilityData {
   free_bike_status: FreeBikeStatusResponse | null;
   errors: string[];
 }
+
+// ── Geo-index types ─────────────────────────────────────────────────
+
+/** A single indexable geographic point extracted from station/vehicle data. */
+export interface StationPoint {
+  lat: number;
+  lon: number;
+  id: string; // station_id or bike_id
+  system_id: string;
+  name: string;
+  type: "station" | "vehicle";
+  capacity?: number;
+}
+
+/** Compact metadata stored alongside the kdbush index in each tile. */
+export interface StationMeta {
+  id: string;
+  sys: string;
+  name: string;
+  type: "station" | "vehicle";
+  cap?: number;
+}
+
+/** Manifest mapping tile keys to their metadata. */
+export interface TileManifest {
+  version: number;
+  built_at: string;
+  total_points: number;
+  total_tiles: number;
+  tiles: Record<string, { count?: number; split?: true }>;
+}
+
+/** A single result from a nearest-neighbor query. */
+export interface NearestResult {
+  point: StationPoint;
+  distance_km: number;
+  tile_key: string;
+}
