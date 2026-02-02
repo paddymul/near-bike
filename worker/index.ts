@@ -20,16 +20,20 @@ import {
   fetchAvailability,
   stationDataToAvailabilityInput,
 } from "../src/lib/fetch-availability.js";
+import { queryNearest } from "../src/lib/geo-query.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
   SystemStationData,
+  TileManifest,
 } from "../src/types/gbfs.js";
 
 // ── KV key conventions ──────────────────────────────────────────────
 
 const KV_SYSTEMS_CATALOG = "systems:catalog";
+const KV_TILE_MANIFEST = "tile:manifest";
 const kvStationKey = (id: string) => `station:${id}`;
+const kvTileKey = (key: string) => `tile:${key}`;
 
 // ── Env bindings ────────────────────────────────────────────────────
 
@@ -153,6 +157,59 @@ async function handleGetAvailability(
   return json(availability);
 }
 
+async function handleGetNearest(
+  kv: KVNamespace,
+  url: URL,
+): Promise<Response> {
+  const lat = parseFloat(url.searchParams.get("lat") ?? "");
+  const lon = parseFloat(url.searchParams.get("lon") ?? "");
+  const k = parseInt(url.searchParams.get("k") ?? "5", 10);
+
+  if (!isFinite(lat) || !isFinite(lon)) {
+    return jsonError("Missing or invalid lat/lon query parameters.", 400);
+  }
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+    return jsonError("lat must be [-90,90], lon must be [-180,180].", 400);
+  }
+  if (!isFinite(k) || k < 1 || k > 100) {
+    return jsonError("k must be between 1 and 100.", 400);
+  }
+
+  // Load manifest from KV
+  const manifestRaw = await kv.get(KV_TILE_MANIFEST);
+  if (!manifestRaw) {
+    return jsonError(
+      "Tile manifest not yet loaded. Upload tiles to KV first.",
+      404,
+    );
+  }
+  const manifest = JSON.parse(manifestRaw) as TileManifest;
+
+  // loadTile reads binary tile data from KV
+  // City tile keys contain colons (city:paris) — KV stores them as-is
+  const loadTile = async (key: string): Promise<ArrayBuffer | null> => {
+    return await kv.get(kvTileKey(key), { type: "arrayBuffer" });
+  };
+
+  const results = await queryNearest(lat, lon, k, manifest, loadTile);
+
+  return json({
+    query: { lat, lon, k },
+    count: results.length,
+    results: results.map((r) => ({
+      distance_km: Math.round(r.distance_km * 1000) / 1000,
+      lat: r.point.lat,
+      lon: r.point.lon,
+      id: r.point.id,
+      system_id: r.point.system_id,
+      name: r.point.name,
+      type: r.point.type,
+      capacity: r.point.capacity ?? null,
+      tile_key: r.tile_key,
+    })),
+  });
+}
+
 // ── Router ──────────────────────────────────────────────────────────
 
 function matchRoute(
@@ -160,6 +217,7 @@ function matchRoute(
 ): { handler: string; param?: string } | null {
   if (pathname === "/systems") return { handler: "getSystems" };
   if (pathname === "/systems/refresh") return { handler: "refreshSystems" };
+  if (pathname === "/nearest") return { handler: "getNearest" };
 
   const stationMatch = pathname.match(/^\/station\/([^/]+)$/);
   if (stationMatch) return { handler: "getStation", param: stationMatch[1] };
@@ -200,6 +258,7 @@ export default {
           "GET /systems/refresh",
           "GET /station/:system_id",
           "GET /availability/:system_id",
+          "GET /nearest?lat=&lon=&k=",
         ],
       });
     }
@@ -213,6 +272,8 @@ export default {
         return handleGetStation(env.GBFS_KV, route.param!);
       case "getAvailability":
         return handleGetAvailability(env.GBFS_KV, route.param!);
+      case "getNearest":
+        return handleGetNearest(env.GBFS_KV, url);
       default:
         return jsonError("Not found", 404);
     }
