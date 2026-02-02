@@ -88,46 +88,60 @@ npx tsx src/scripts/fetch-availability.ts "Citi Bike"    # repeat: refresh avail
 
 ### 4. Build geo-index tiles
 
-Reads all fetched station data from `data/stations/*.json`, extracts every geo point (stations + free-floating vehicles), and builds a set of binary [kdbush](https://github.com/mourner/kdbush) tiles partitioned by [geohash](https://en.wikipedia.org/wiki/Geohash).
+Reads all fetched station data from `data/stations/*.json`, extracts every geo point (stations + free-floating vehicles), and builds a two-tier spatial index of binary [kdbush](https://github.com/mourner/kdbush) tiles.
 
 ```bash
 pnpm build-tiles
+
+# Custom target size (default 5000 points per box)
+pnpm build-tiles -- --target-size 3000
 ```
 
 Output:
-- `data/tiles/manifest.json` — tile manifest (~80KB, lists every tile key + point count)
-- `data/tiles/<geohash>.bin` — one binary tile per geohash cell
+- `data/tiles/box-index.bin` — routing index (~5 KB, KDBush of ~120 box centers)
+- `data/tiles/box-NNN.bin` — one data tile per box (~340 KB each, ~5000 points)
 
-The tiling is adaptive:
-- Each geohash-4 cell (~40km) becomes one tile, unless it has more than 2,000 points
-- Dense cells (e.g. Paris, Milan, Zurich) are split into geohash-5 sub-cells (~5km)
-- Result: ~2,000 tiles covering 598K+ stations and vehicles worldwide
+The tiling groups points into bounding boxes:
+- Points are grouped by GBFS system first, keeping systems together in boxes
+- Large systems (>6500 points) are recursively split along the median latitude or longitude
+- Small nearby systems are greedily merged into the same box (within 500 km)
+- Bounding boxes are expanded by 10% for overlap, with closest-center tiebreaking
+- Result: ~120 boxes covering 598K+ stations and vehicles worldwide
 
 #### Binary tile format
 
-Each `.bin` file is a self-contained blob:
+Both the box-index and data tiles use the same self-contained binary format:
 
 ```
-┌──────────────────────────────────────────────┐
-│ HEADER (12 bytes)                            │
-│   magic: 0x4742 ("GB")        [2 bytes]      │
-│   version: 1                  [2 bytes]      │
-│   point_count: N              [4 bytes]      │
-│   metadata_offset: M          [4 bytes]      │
-├──────────────────────────────────────────────┤
-│ KDBUSH INDEX (variable)                      │
-│   Raw kdbush ArrayBuffer — zero-copy restore │
-│   with KDBush.from()                         │
-├──────────────────────────────────────────────┤
-│ METADATA (starts at byte M)                  │
-│   JSON array: [{ id, sys, name, cap? }, ...] │
-│   Same order as kdbush point indices         │
-└──────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ HEADER (12 bytes)                                        │
+│   magic: 0x4742 ("GB")                    [2 bytes]      │
+│   version: 1                              [2 bytes]      │
+│   point_count: N                          [4 bytes]      │
+│   metadata_offset: M                      [4 bytes]      │
+├──────────────────────────────────────────────────────────┤
+│ KDBUSH INDEX (variable)                                  │
+│   Raw kdbush ArrayBuffer — zero-copy restore             │
+│   with KDBush.from()                                     │
+├──────────────────────────────────────────────────────────┤
+│ METADATA (starts at byte M)                              │
+│   JSON-encoded metadata (UTF-8)                          │
+│                                                          │
+│   Box-index tiles:                                       │
+│     BoxIndexMeta[] — { box, bbox, n }                    │
+│                                                          │
+│   Data tiles (compact string-table format):              │
+│     { systems: ["velib", ...],                           │
+│       types: ["station", "vehicle"],                     │
+│       points: [{ i, s, t, name, cap? }, ...] }           │
+│     s/t are indices into the systems/types tables         │
+│     i is a sequential integer (point identity)           │
+└──────────────────────────────────────────────────────────┘
 ```
 
 ### 5. Query nearest bikes
 
-Given a latitude and longitude, finds the closest bike stations and vehicles by loading the relevant tiles and running a kNN (k-nearest neighbors) query using [geokdbush](https://github.com/mourner/geokdbush) (haversine-aware).
+Given a latitude and longitude, finds the closest bike stations and vehicles using the two-tier KDBush index and [geokdbush](https://github.com/mourner/geokdbush) (haversine-aware kNN).
 
 ```bash
 # Find 5 nearest (default)
@@ -140,22 +154,22 @@ pnpm query-nearest -- 48.8566 2.3522 --k 10
 Output:
 
 ```
-Querying nearest to (48.8566, 2.3522)…
-Loaded manifest: 2,000 tiles, 598,212 points
-Loading tiles: u09tv, u09ts, u09te, u09tu (4 tiles)
+Querying nearest to (48.8566, 2.3522) with k=5…
+Loaded box-index: 120 boxes
 
-  #  Distance  System         Name                          Type     Cap
-  1   0.08 km  velib-paris    Rue de Rivoli - Châtelet      station   34
-  2   0.12 km  dott-paris     (dockless)                    vehicle    —
-  3   0.15 km  velib-paris    Place du Châtelet             station   28
-  4   0.19 km  lime-paris     (dockless)                    vehicle    —
-  5   0.23 km  velib-paris    Quai de la Mégisserie         station   42
+    #  Distance    System                Name                            Type      Cap
+  ──────────────────────────────────────────────────────────────────────────────────────────
+    1  80 m        velib-paris           Rue de Rivoli - Châtelet        station   34
+    2  120 m       dott-paris            (dockless: #47)                 vehicle   —
+    3  150 m       velib-paris           Place du Châtelet               station   28
+    4  190 m       lime-paris            (dockless: #102)                vehicle   —
+    5  230 m       velib-paris           Quai de la Mégisserie           station   42
 ```
 
-The query automatically:
-1. Resolves which tile(s) to load using the manifest
-2. Checks neighboring geohash cells to catch points near tile borders
-3. Merges results across tiles and sorts by haversine distance
+The query loads exactly **one data tile** per request:
+1. Loads the box-index (~5 KB, cached) and finds the 5 nearest box centers
+2. Picks the box whose bounding box contains the query point (closest-center tiebreaking)
+3. Loads that single box tile and runs kNN within it
 
 ### Full workflow
 
@@ -181,10 +195,14 @@ npx wrangler dev --port 8787
 
 | Route | Description |
 |---|---|
+| `GET /` | Landing page with geolocation — redirects to `/nearby` |
+| `GET /nearby?lat=&lon=` | Server-rendered HTML page showing nearest bikes |
+| `GET /nearest?lat=&lon=&k=` | JSON API: nearest bikes (default k=5) |
 | `GET /systems` | Return cached systems catalog from KV |
 | `GET /systems/refresh` | Re-fetch systems.csv from GitHub, store in KV |
 | `GET /station/:system_id` | Fetch full station data (cached 24h in KV) |
 | `GET /availability/:system_id` | Refresh just availability using cached discovery |
+| `GET /api` | List available API routes |
 
 ### Example
 
@@ -197,6 +215,12 @@ curl http://localhost:8787/station/dublin
 
 # Refresh just availability (fast — skips discovery)
 curl http://localhost:8787/availability/dublin
+
+# Query nearest bikes (JSON)
+curl "http://localhost:8787/nearest?lat=53.3498&lon=-6.2603&k=5"
+
+# Or open the HTML UI in a browser
+open "http://localhost:8787/nearby?lat=53.3498&lon=-6.2603"
 ```
 
 ### Cron
@@ -232,32 +256,46 @@ src/
     fetch-systems-catalog.ts             # Pure fn: systems.csv → SystemsCatalog
     fetch-station-data.ts                # Pure fn: system → station/vehicle data
     fetch-availability.ts                # Pure fn: cached discovery → fresh availability
-    geohash.ts                           # Pure fn: geohash encode/decode/neighbors
+    box-assign.ts                        # Pure fn: assign points to bounding boxes
     geo-tile.ts                          # Pure fn: tile building + binary serialization
-    geo-query.ts                         # Pure fn: kNN query with tile routing
+    geo-query.ts                         # Pure fn: two-tier kNN query with box routing
+    content-hash.ts                      # Pure fn: content hashing for change detection
+    ingest-db.ts                         # SQLite metadata DB for ingest pipeline
+    ingest-scheduler.ts                  # Batch ingest scheduling logic
+    compact-parquet.ts                   # Parquet compaction for historical data
   scripts/
     fetch-systems.ts                     # CLI: fetches catalog → data/systems.json
     fetch-station.ts                     # CLI: fetches station data → data/stations/
     fetch-availability.ts                # CLI: refreshes availability → data/availability/
     build-tiles.ts                       # CLI: builds geo-index tiles → data/tiles/
     query-nearest.ts                     # CLI: queries nearest bikes from tiles
+    ingest.ts                            # CLI: batch ingest with scheduling
+    ingest-init.ts                       # CLI: initialize ingest database
+    ingest-status.ts                     # CLI: show ingest status
+    compact.ts                           # CLI: compact snapshots to parquet
+    rebuild-index.ts                     # CLI: rebuild index with change detection
   test/
     fixtures/                            # Small example JSON/CSV for tests
     fetch-systems-catalog.test.ts
     fetch-station-data.test.ts
     fetch-availability.test.ts
-    geohash.test.ts
+    box-assign.test.ts
     geo-tile.test.ts
     geo-query.test.ts
+    content-hash.test.ts
+    ingest-db.test.ts
+    ingest-scheduler.test.ts
+    compact-parquet.test.ts
 worker/
   index.ts                               # Cloudflare Worker (routes + cron)
+  pages.ts                               # Server-rendered HTML pages
   index.test.ts                          # Worker tests with mock KV
   tsconfig.json                          # Worker-specific TS config
 wrangler.toml                            # Wrangler configuration
 data/                                    # Fetched data (gitignored)
   stations/                              #   Per-system station data JSON files
   availability/                          #   Per-system availability JSON files
-  tiles/                                 #   Geo-index tiles (manifest.json + *.bin)
+  tiles/                                 #   Geo-index tiles (box-index.bin + box-NNN.bin)
 ```
 
 ## Architecture
@@ -292,21 +330,39 @@ The geo-index is built from scraped station data and uses two key libraries:
 - **[kdbush](https://github.com/mourner/kdbush)** — static KD-tree for 2D points. 2× less memory than flatbush for point data. Serializes to/from `ArrayBuffer` with zero-copy `KDBush.from()` restore.
 - **[geokdbush](https://github.com/mourner/geokdbush)** — haversine-aware kNN queries on kdbush indexes. `around(index, lon, lat, k)` returns indices sorted by distance. ~0.025ms per query on 500K points.
 
-#### Tiling strategy
+#### Two-tier KDBush architecture
 
-Points are partitioned into geohash cells to keep individual tiles small and loadable independently:
+The spatial index has two tiers, both using the same binary tile format and KDBush:
 
-- **Geohash-4** (~40km cells) as the base granularity
-- Cells with >2,000 points are split to **geohash-5** (~5km cells)
-- A **manifest** maps every tile key to its point count, with `split: true` markers for subdivided cells
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│  Tier 1: box-index.bin (~5 KB)                                      │
+│    KDBush of ~120 box center-points                                 │
+│    Metadata: [{ box: "box-001", bbox: {...}, n: 4832 }, ...]        │
+│                                                                     │
+│  Tier 2: box-NNN.bin (~340 KB each, ~120 tiles)                     │
+│    KDBush of ~5000 station/vehicle points                           │
+│    Metadata: { systems: [...], types: [...], points: [...] }        │
+│    Compact format — system_id and type stored as string-table refs  │
+└─────────────────────────────────────────────────────────────────────┘
+```
 
-This gives ~2,000 tiles total, each under 200KB. A query loads 2-5 tiles (1 manifest read + 1-4 tile reads), keeping the CPU budget under 5ms — well within Cloudflare Workers free tier limits.
+#### Box assignment strategy
+
+Points are grouped into boxes by the `assignPointsToBoxes()` algorithm:
+
+1. **System-first grouping** — all points from a GBFS system start in one group
+2. **Recursive median-split** — groups with >6500 points are split along the median lat or lon
+3. **Greedy merge** — small groups are merged with their nearest neighbor (within 500 km)
+4. **Bbox expansion** — bounding boxes are expanded by 10% to create overlap zones
+
+This keeps systems together (no fragmentation across arbitrary grid cells), handles dense cities naturally via overlap + closest-center tiebreaking, and eliminates the need for hardcoded city zones or geohash cells.
 
 #### Query flow
 
 ```
-lat,lon → geohash-4 → manifest lookup → resolve tile key(s) → load tile(s)
-       → KDBush.from(buffer) → geokdbush.around(index, lon, lat, k) → merge + sort → results
+lat,lon → around(boxIndex, lon, lat, 5) → check bbox containment → closest center wins
+       → load single box-NNN.bin → around(tileIndex, lon, lat, k) → results
 ```
 
-Neighbor tiles are automatically checked to catch points near cell borders.
+A query always loads exactly **1 data tile**. The box-index (~5 KB) is loaded once and cached. Total: 2 KV reads on first request, 1 KV read on subsequent requests. CPU budget is well under 5ms — within Cloudflare Workers free tier limits.
