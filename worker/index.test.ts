@@ -4,6 +4,9 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import worker from "./index.js";
 import type { Env } from "./index.js";
+import { extractPoints, buildTile, buildBoxIndex } from "../src/lib/geo-tile.js";
+import { assignPointsToBoxes } from "../src/lib/box-assign.js";
+import type { SystemStationData } from "../src/types/gbfs.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = resolve(__dirname, "../src/test/fixtures");
@@ -23,16 +26,30 @@ const freeBikeStatusUpdated = loadFixture("free-bike-status-updated.json");
 // ── Mock KV ─────────────────────────────────────────────────────────
 
 class MockKV {
-  private store = new Map<string, { value: string; expiration?: number }>();
+  private store = new Map<
+    string,
+    { value: string | ArrayBuffer; expiration?: number }
+  >();
 
-  async get(key: string): Promise<string | null> {
+  async get(
+    key: string,
+    opts?: { type?: string },
+  ): Promise<string | ArrayBuffer | null> {
     const entry = this.store.get(key);
-    return entry?.value ?? null;
+    if (!entry) return null;
+    if (opts?.type === "arrayBuffer") {
+      return entry.value instanceof ArrayBuffer
+        ? entry.value
+        : new TextEncoder().encode(entry.value).buffer;
+    }
+    return typeof entry.value === "string"
+      ? entry.value
+      : new TextDecoder().decode(entry.value);
   }
 
   async put(
     key: string,
-    value: string,
+    value: string | ArrayBuffer,
     opts?: { expirationTtl?: number },
   ): Promise<void> {
     this.store.set(key, {
@@ -101,14 +118,15 @@ describe("Worker", () => {
     env = makeEnv(kv);
   });
 
-  describe("GET / (root)", () => {
-    it("returns list of available routes", async () => {
+  describe("GET / (landing page)", () => {
+    it("returns HTML with geolocation script", async () => {
       const resp = await worker.fetch(request("/"), env);
       expect(resp.status).toBe(200);
-      const body = await jsonBody<{ routes: string[] }>(resp);
-      expect(body.routes).toContain("GET /systems");
-      expect(body.routes).toContain("GET /station/:system_id");
-      expect(body.routes).toContain("GET /availability/:system_id");
+      expect(resp.headers.get("Content-Type")).toContain("text/html");
+      const body = await resp.text();
+      expect(body).toContain("navigator.geolocation");
+      expect(body).toContain("Closest Bike");
+      expect(body).toContain("/nearby");
     });
   });
 
@@ -121,7 +139,7 @@ describe("Worker", () => {
     });
 
     it("includes CORS header on JSON responses", async () => {
-      const resp = await worker.fetch(request("/"), env);
+      const resp = await worker.fetch(request("/api"), env);
       expect(resp.headers.get("Access-Control-Allow-Origin")).toBe("*");
     });
   });
@@ -356,6 +374,75 @@ describe("Worker", () => {
       } finally {
         restore();
       }
+    });
+  });
+
+  describe("GET /api", () => {
+    it("returns JSON routes list", async () => {
+      const resp = await worker.fetch(request("/api"), env);
+      expect(resp.status).toBe(200);
+      expect(resp.headers.get("Content-Type")).toContain("application/json");
+      const body = await jsonBody<{ routes: string[] }>(resp);
+      expect(body.routes).toContain("GET /systems");
+      expect(body.routes).toContain("GET /nearest?lat=&lon=&k=");
+    });
+  });
+
+  describe("GET /nearby", () => {
+    async function seedTiles() {
+      const stationData = JSON.parse(
+        loadFixture("station-data-geo.json"),
+      ) as SystemStationData;
+      const points = extractPoints(stationData);
+      const boxes = assignPointsToBoxes(points, 5000);
+      const boxIndexBuf = buildBoxIndex(boxes);
+      await kv.put("tile:box-index", boxIndexBuf);
+      for (const box of boxes) {
+        if (box.points.length > 0) {
+          await kv.put(`tile:${box.boxId}`, buildTile(box.points));
+        }
+      }
+    }
+
+    it("returns HTML with results table", async () => {
+      await seedTiles();
+      const resp = await worker.fetch(
+        request("/nearby?lat=48.8566&lon=2.3522"),
+        env,
+      );
+      expect(resp.status).toBe(200);
+      expect(resp.headers.get("Content-Type")).toContain("text/html");
+      const body = await resp.text();
+      expect(body).toContain("<table");
+      expect(body).toContain("Nearby Bikes");
+      expect(body).toContain("48.8566");
+    });
+
+    it("returns error HTML for missing params", async () => {
+      const resp = await worker.fetch(request("/nearby"), env);
+      expect(resp.status).toBe(400);
+      expect(resp.headers.get("Content-Type")).toContain("text/html");
+      const body = await resp.text();
+      expect(body).toContain("Missing or invalid");
+    });
+
+    it("returns error HTML for out-of-range coords", async () => {
+      const resp = await worker.fetch(
+        request("/nearby?lat=200&lon=2"),
+        env,
+      );
+      expect(resp.status).toBe(400);
+      const body = await resp.text();
+      expect(body).toContain("lat must be");
+    });
+  });
+
+  describe("unknown routes", () => {
+    it("returns 404 JSON for unmatched paths", async () => {
+      const resp = await worker.fetch(request("/nonexistent"), env);
+      expect(resp.status).toBe(404);
+      const body = await jsonBody<{ error: string }>(resp);
+      expect(body.error).toBe("Not found");
     });
   });
 });

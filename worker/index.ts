@@ -21,17 +21,22 @@ import {
   stationDataToAvailabilityInput,
 } from "../src/lib/fetch-availability.js";
 import { queryNearest } from "../src/lib/geo-query.js";
+import { parseBoxIndex } from "../src/lib/geo-tile.js";
+import {
+  landingPageHtml,
+  nearbyPageHtml,
+  errorPageHtml,
+} from "./pages.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
   SystemStationData,
-  TileManifest,
 } from "../src/types/gbfs.js";
 
 // ── KV key conventions ──────────────────────────────────────────────
 
 const KV_SYSTEMS_CATALOG = "systems:catalog";
-const KV_TILE_MANIFEST = "tile:manifest";
+const KV_BOX_INDEX = "tile:box-index";
 const kvStationKey = (id: string) => `station:${id}`;
 const kvTileKey = (key: string) => `tile:${key}`;
 
@@ -55,6 +60,13 @@ function json(data: unknown, status = 200): Response {
 
 function jsonError(message: string, status = 400): Response {
   return json({ error: message }, status);
+}
+
+function html(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
 }
 
 /** Find a system by system_id in the catalog. */
@@ -175,39 +187,85 @@ async function handleGetNearest(
     return jsonError("k must be between 1 and 100.", 400);
   }
 
-  // Load manifest from KV
-  const manifestRaw = await kv.get(KV_TILE_MANIFEST);
-  if (!manifestRaw) {
+  // Load box-index from KV
+  const boxIndexBuf = await kv.get(KV_BOX_INDEX, { type: "arrayBuffer" });
+  if (!boxIndexBuf) {
     return jsonError(
-      "Tile manifest not yet loaded. Upload tiles to KV first.",
+      "Box index not yet loaded. Upload tiles to KV first.",
       404,
     );
   }
-  const manifest = JSON.parse(manifestRaw) as TileManifest;
+  const boxIndex = parseBoxIndex(boxIndexBuf);
 
   // loadTile reads binary tile data from KV
-  // City tile keys contain colons (city:paris) — KV stores them as-is
   const loadTile = async (key: string): Promise<ArrayBuffer | null> => {
     return await kv.get(kvTileKey(key), { type: "arrayBuffer" });
   };
 
-  const results = await queryNearest(lat, lon, k, manifest, loadTile);
+  const results = await queryNearest(lat, lon, k, boxIndex, loadTile);
 
   return json({
     query: { lat, lon, k },
     count: results.length,
     results: results.map((r) => ({
       distance_km: Math.round(r.distance_km * 1000) / 1000,
-      lat: r.point.lat,
-      lon: r.point.lon,
-      id: r.point.id,
-      system_id: r.point.system_id,
-      name: r.point.name,
-      type: r.point.type,
-      capacity: r.point.capacity ?? null,
+      lat: r.lat,
+      lon: r.lon,
+      id: r.id,
+      system_id: r.system_id,
+      name: r.name,
+      type: r.type,
+      capacity: r.capacity ?? null,
       tile_key: r.tile_key,
     })),
   });
+}
+
+async function handleNearbyPage(
+  kv: KVNamespace,
+  url: URL,
+): Promise<Response> {
+  const lat = parseFloat(url.searchParams.get("lat") ?? "");
+  const lon = parseFloat(url.searchParams.get("lon") ?? "");
+
+  if (!isFinite(lat) || !isFinite(lon)) {
+    return html(errorPageHtml("Missing or invalid lat/lon parameters."), 400);
+  }
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+    return html(
+      errorPageHtml("lat must be [-90,90], lon must be [-180,180]."),
+      400,
+    );
+  }
+
+  const boxIndexBuf = await kv.get(KV_BOX_INDEX, { type: "arrayBuffer" });
+  if (!boxIndexBuf) {
+    return html(
+      errorPageHtml("Tile index not yet loaded. Try again later."),
+      503,
+    );
+  }
+  const boxIndex = parseBoxIndex(boxIndexBuf);
+
+  const loadTile = async (key: string): Promise<ArrayBuffer | null> => {
+    return await kv.get(kvTileKey(key), { type: "arrayBuffer" });
+  };
+
+  const results = await queryNearest(lat, lon, 10, boxIndex, loadTile);
+
+  return html(
+    nearbyPageHtml(
+      results.map((r) => ({
+        name: r.name,
+        system_id: r.system_id,
+        type: r.type,
+        distance_km: Math.round(r.distance_km * 1000) / 1000,
+        capacity: r.capacity ?? null,
+      })),
+      lat,
+      lon,
+    ),
+  );
 }
 
 // ── Router ──────────────────────────────────────────────────────────
@@ -215,6 +273,9 @@ async function handleGetNearest(
 function matchRoute(
   pathname: string,
 ): { handler: string; param?: string } | null {
+  if (pathname === "/") return { handler: "landingPage" };
+  if (pathname === "/nearby") return { handler: "nearbyPage" };
+  if (pathname === "/api") return { handler: "apiIndex" };
   if (pathname === "/systems") return { handler: "getSystems" };
   if (pathname === "/systems/refresh") return { handler: "refreshSystems" };
   if (pathname === "/nearest") return { handler: "getNearest" };
@@ -252,18 +313,27 @@ export default {
     const route = matchRoute(url.pathname);
 
     if (!route) {
-      return json({
-        routes: [
-          "GET /systems",
-          "GET /systems/refresh",
-          "GET /station/:system_id",
-          "GET /availability/:system_id",
-          "GET /nearest?lat=&lon=&k=",
-        ],
-      });
+      return jsonError("Not found", 404);
     }
 
     switch (route.handler) {
+      case "landingPage":
+        return html(landingPageHtml());
+      case "nearbyPage":
+        return handleNearbyPage(env.GBFS_KV, url);
+      case "apiIndex":
+        return json({
+          routes: [
+            "GET /",
+            "GET /nearby?lat=&lon=",
+            "GET /api",
+            "GET /systems",
+            "GET /systems/refresh",
+            "GET /station/:system_id",
+            "GET /availability/:system_id",
+            "GET /nearest?lat=&lon=&k=",
+          ],
+        });
       case "getSystems":
         return handleGetSystems(env.GBFS_KV);
       case "refreshSystems":
