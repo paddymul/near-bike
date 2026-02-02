@@ -78,9 +78,11 @@ async function main() {
   );
 
   // loadTile reads from disk
+  // City tile keys use "city:" prefix — filenames use dashes instead of colons
   const loadTile = async (key: string): Promise<ArrayBuffer | null> => {
     try {
-      const buffer = readFileSync(resolve(TILES_DIR, `${key}.bin`));
+      const safeKey = key.replace(/:/g, "-");
+      const buffer = readFileSync(resolve(TILES_DIR, `${safeKey}.bin`));
       // Convert Node Buffer to ArrayBuffer
       return buffer.buffer.slice(
         buffer.byteOffset,

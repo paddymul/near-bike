@@ -274,3 +274,53 @@ describe("buildManifest", () => {
     expect(Object.keys(manifest.tiles)).toHaveLength(0);
   });
 });
+
+describe("buildManifest v2 (with city zones)", () => {
+  it("produces a v2 manifest with cities section when city zones are provided", () => {
+    const points = extractPoints(stationData);
+    const tileMap = assignPointsToTiles(points);
+    const cityZones = [
+      {
+        key: "city:paris",
+        label: "Paris",
+        gh4Cells: ["u09t", "u09w"],
+        bbox: { minLat: 48.8, maxLat: 48.9, minLon: 2.2, maxLon: 2.4 },
+        count: 9,
+      },
+    ];
+    const manifest = buildManifest(tileMap, cityZones);
+    expect(manifest.version).toBe(2);
+    expect(manifest.cities).toBeDefined();
+    expect(manifest.cities!["city:paris"]).toBeDefined();
+    expect(manifest.cities!["city:paris"]!.label).toBe("Paris");
+    expect(manifest.cities!["city:paris"]!.count).toBe(9);
+    expect(manifest.cities!["city:paris"]!.gh4Cells).toEqual(["u09t", "u09w"]);
+  });
+
+  it("produces a v1 manifest when no city zones are provided", () => {
+    const points = extractPoints(stationData);
+    const tileMap = assignPointsToTiles(points);
+    const manifest = buildManifest(tileMap);
+    expect(manifest.version).toBe(1);
+    expect(manifest.cities).toBeUndefined();
+  });
+
+  it("adds children arrays for remaining split tiles in v2", () => {
+    const points = extractPoints(stationData);
+    // Low threshold to force gh5 splitting
+    const tileMap = assignPointsToTiles(points, 5);
+    const manifest = buildManifest(tileMap, []);
+    // u09t should have children (it was split)
+    const u09tEntry = manifest.tiles["u09t"];
+    expect(u09tEntry).toBeDefined();
+    if (u09tEntry?.children) {
+      expect(Array.isArray(u09tEntry.children)).toBe(true);
+      expect(u09tEntry.children.length).toBeGreaterThan(0);
+      // All children should be gh5 keys starting with u09t
+      for (const child of u09tEntry.children) {
+        expect(child.startsWith("u09t")).toBe(true);
+        expect(child.length).toBe(5);
+      }
+    }
+  });
+});

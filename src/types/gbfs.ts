@@ -146,13 +146,30 @@ export interface StationMeta {
   cap?: number;
 }
 
+/** Bounding box for a geographic region. */
+export interface BBox {
+  minLat: number;
+  maxLat: number;
+  minLon: number;
+  maxLon: number;
+}
+
+/** A city zone entry in the v2 manifest. */
+export interface CityManifestEntry {
+  label: string;
+  bbox: BBox;
+  count: number;
+  gh4Cells: string[];
+}
+
 /** Manifest mapping tile keys to their metadata. */
 export interface TileManifest {
   version: number;
   built_at: string;
   total_points: number;
   total_tiles: number;
-  tiles: Record<string, { count?: number; split?: true }>;
+  cities?: Record<string, CityManifestEntry>;
+  tiles: Record<string, { count?: number; split?: true; children?: string[] }>;
 }
 
 /** A single result from a nearest-neighbor query. */

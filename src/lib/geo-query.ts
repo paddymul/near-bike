@@ -9,6 +9,7 @@
 import { around, distance } from "geokdbush";
 import { encodeGeohash, geohashNeighbors } from "./geohash.js";
 import { parseTile } from "./geo-tile.js";
+import { findCityZone, distanceToBboxEdge } from "./city-zones.js";
 import type {
   TileManifest,
   StationPoint,
@@ -36,8 +37,30 @@ export async function queryNearest(
 ): Promise<NearestResult[]> {
   if (k <= 0) return [];
 
-  // Step 1: Determine which tiles to load
-  const tileKeys = resolveTileKeys(lat, lon, manifest);
+  // Step 1: Check city zones first (v2 manifests)
+  const cityKey = findCityZone(lat, lon, manifest);
+  let tileKeys: string[];
+
+  if (cityKey) {
+    tileKeys = [cityKey];
+    // Boundary expansion: if near the edge of the city bbox, also load
+    // the underlying geohash tile(s) for points just outside the city
+    const cityEntry = manifest.cities?.[cityKey];
+    if (cityEntry) {
+      const edgeDist = distanceToBboxEdge(lat, lon, cityEntry.bbox);
+      if (edgeDist < 2) {
+        // Within 2km of city bbox edge — also load geohash neighbors
+        const geohashKeys = resolveGeohashTileKeys(lat, lon, manifest);
+        for (const gk of geohashKeys) {
+          tileKeys.push(gk);
+        }
+      }
+    }
+  } else {
+    // Step 1b: Fall back to geohash tile routing
+    tileKeys = resolveGeohashTileKeys(lat, lon, manifest);
+  }
+
   if (tileKeys.length === 0) return [];
 
   // Step 2: Load tiles in parallel
@@ -97,15 +120,16 @@ export async function queryNearest(
 }
 
 /**
- * Determine which tile keys to load for a query at (lat, lon).
+ * Determine which geohash tile keys to load for a query at (lat, lon).
  *
  * Strategy:
  * 1. Compute the query point's geohash-4 cell
- * 2. If the cell is split → compute geohash-5, use that + its neighbors
+ * 2. If the cell has children (v2) or split (v1) → drill to geohash-5
  * 3. If the cell exists as-is → use it + its geohash-4 neighbors
- * 4. Filter to only keys that exist in the manifest
+ * 4. Skip any gh4 cells absorbed by city zones
+ * 5. Filter to only keys that exist in the manifest
  */
-function resolveTileKeys(
+function resolveGeohashTileKeys(
   lat: number,
   lon: number,
   manifest: TileManifest,
@@ -113,9 +137,22 @@ function resolveTileKeys(
   const gh4 = encodeGeohash(lat, lon, 4);
   const gh4Entry = manifest.tiles[gh4];
 
+  // Build a set of gh4 cells absorbed by city zones (skip these)
+  const cityAbsorbedGh4s = new Set<string>();
+  if (manifest.cities) {
+    for (const city of Object.values(manifest.cities)) {
+      for (const cell of city.gh4Cells) {
+        cityAbsorbedGh4s.add(cell);
+      }
+    }
+  }
+
   const keys = new Set<string>();
 
-  if (gh4Entry?.split) {
+  // Check if this gh4 cell was split (v2: children array; v1: split marker)
+  const isSplit = gh4Entry?.children || gh4Entry?.split;
+
+  if (isSplit) {
     // This gh4 cell was split to gh5 — use the more precise key
     const gh5 = encodeGeohash(lat, lon, 5);
     keys.add(gh5);
@@ -123,16 +160,23 @@ function resolveTileKeys(
     for (const neighbor of geohashNeighbors(gh5)) {
       keys.add(neighbor);
     }
-  } else {
-    // Use gh4 directly
+  } else if (!cityAbsorbedGh4s.has(gh4)) {
+    // Use gh4 directly (unless it was absorbed by a city zone)
     keys.add(gh4);
     // Add gh4-level neighbors
     for (const neighbor of geohashNeighbors(gh4)) {
-      // A neighbor might itself be split — if so, we need its gh5 children
+      // Skip city-absorbed neighbors
+      if (cityAbsorbedGh4s.has(neighbor)) continue;
+
       const neighborEntry = manifest.tiles[neighbor];
-      if (neighborEntry?.split) {
-        // For a split neighbor, we'd ideally load only the closest sub-tile.
-        // As a simplification, load all gh5 children of this neighbor that exist.
+
+      // v2: use children array directly (O(1) instead of O(n) scan)
+      if (neighborEntry?.children) {
+        for (const child of neighborEntry.children) {
+          keys.add(child);
+        }
+      } else if (neighborEntry?.split) {
+        // v1 fallback: scan for gh5 children (legacy O(n) behavior)
         for (const tileKey of Object.keys(manifest.tiles)) {
           if (tileKey.startsWith(neighbor) && tileKey.length === 5) {
             keys.add(tileKey);

@@ -24,7 +24,9 @@ import type {
   StationPoint,
   StationMeta,
   TileManifest,
+  CityManifestEntry,
 } from "../types/gbfs.js";
+import type { DetectedCityZone } from "./city-zones.js";
 
 /**
  * Coerce a station name to a string.
@@ -283,41 +285,76 @@ export function parseTile(buffer: ArrayBuffer): {
 /**
  * Build a tile manifest from a tile assignment map.
  *
- * For geohash-4 cells that were split into geohash-5 sub-tiles,
- * the manifest includes a `split: true` marker at the parent gh4 key.
+ * v1 format (no city zones): geohash-5 sub-tiles get `split: true` markers.
+ * v2 format (with city zones): cities section + `children` arrays for remaining splits.
  *
- * @param tileMap Map of tile key → array of points
+ * @param tileMap Map of tile key → array of points (geohash tiles only, not city tiles)
+ * @param cityZones Optional array of detected city zones (triggers v2 format)
  * @returns TileManifest object
  */
 export function buildManifest(
   tileMap: Map<string, StationPoint[]>,
+  cityZones?: DetectedCityZone[],
 ): TileManifest {
-  const tiles: Record<string, { count?: number; split?: true }> = {};
+  const isV2 = cityZones !== undefined;
+  const tiles: Record<string, { count?: number; split?: true; children?: string[] }> = {};
   let totalPoints = 0;
   let totalTiles = 0;
-  const splitParents = new Set<string>();
+  const splitParents = new Map<string, string[]>(); // parent → children
 
   for (const [key, points] of tileMap) {
     tiles[key] = { count: points.length };
     totalPoints += points.length;
     totalTiles++;
 
-    // If this is a geohash-5 key, mark the parent geohash-4 as split
+    // If this is a geohash-5 key, track the parent
     if (key.length === 5) {
-      splitParents.add(key.slice(0, 4));
+      const parent = key.slice(0, 4);
+      let children = splitParents.get(parent);
+      if (!children) {
+        children = [];
+        splitParents.set(parent, children);
+      }
+      children.push(key);
     }
   }
 
-  // Add split markers for parent cells
-  for (const parent of splitParents) {
-    tiles[parent] = { split: true };
+  // Add split markers / children arrays for parent cells
+  for (const [parent, children] of splitParents) {
+    if (isV2) {
+      tiles[parent] = { children };
+    } else {
+      tiles[parent] = { split: true };
+    }
   }
 
-  return {
-    version: 1,
+  // Build cities section for v2
+  let cities: Record<string, CityManifestEntry> | undefined;
+  if (isV2 && cityZones && cityZones.length > 0) {
+    cities = {};
+    for (const zone of cityZones) {
+      cities[zone.key] = {
+        label: zone.label,
+        bbox: zone.bbox,
+        count: zone.count,
+        gh4Cells: zone.gh4Cells,
+      };
+      totalPoints += zone.count;
+      totalTiles++;
+    }
+  }
+
+  const manifest: TileManifest = {
+    version: isV2 ? 2 : 1,
     built_at: new Date().toISOString(),
     total_points: totalPoints,
     total_tiles: totalTiles,
     tiles,
   };
+
+  if (cities) {
+    manifest.cities = cities;
+  }
+
+  return manifest;
 }

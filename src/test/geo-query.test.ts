@@ -2,10 +2,9 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SystemStationData } from "../types/gbfs.js";
+import type { SystemStationData, TileManifest } from "../types/gbfs.js";
 import { extractPoints, assignPointsToTiles, buildTile, buildManifest } from "../lib/geo-tile.js";
 import { queryNearest } from "../lib/geo-query.js";
-import type { TileManifest } from "../types/gbfs.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = resolve(__dirname, "fixtures");
@@ -214,6 +213,100 @@ describe("queryNearest", () => {
         const entry = manifest.tiles[r.tile_key];
         expect(entry).toBeDefined();
       }
+    });
+  });
+
+  describe("city zone queries", () => {
+    /**
+     * Build a v2 manifest with a city zone containing all Paris test points,
+     * plus a separate geohash tile for a NYC point.
+     */
+    function buildCityZoneTiles() {
+      const points = extractPoints(stationData);
+      // Build one city tile with all Paris points
+      const cityTileBuffer = buildTile(points);
+      const tiles = new Map<string, ArrayBuffer>();
+      tiles.set("city:paris", cityTileBuffer);
+
+      // Also build a regular geohash tile with a NYC point
+      const nycPoint = {
+        lat: 40.7128,
+        lon: -74.006,
+        id: "nyc-1",
+        system_id: "nyc_bikes",
+        name: "Times Square",
+        type: "station" as const,
+        capacity: 50,
+      };
+      tiles.set("dr5r", buildTile([nycPoint]));
+
+      const manifest: TileManifest = {
+        version: 2,
+        built_at: "2026-02-02T00:00:00.000Z",
+        total_points: 10,
+        total_tiles: 2,
+        cities: {
+          "city:paris": {
+            label: "Paris",
+            bbox: { minLat: 48.84, maxLat: 48.88, minLon: 2.33, maxLon: 2.38 },
+            count: 9,
+            gh4Cells: ["u09t", "u09w"],
+          },
+        },
+        tiles: {
+          dr5r: { count: 1 },
+        },
+      };
+
+      return { manifest, tiles };
+    }
+
+    it("finds results from a city zone tile", async () => {
+      const { manifest, tiles } = buildCityZoneTiles();
+      const results = await queryNearest(
+        48.8566, 2.3522, 5,
+        manifest, makeLoadTile(tiles),
+      );
+      expect(results.length).toBeGreaterThan(0);
+      expect(results[0]!.tile_key).toBe("city:paris");
+      expect(results[0]!.point.system_id).toBe("test_paris");
+    });
+
+    it("returns all city zone points when k is large", async () => {
+      const { manifest, tiles } = buildCityZoneTiles();
+      const results = await queryNearest(
+        48.8566, 2.3522, 9,
+        manifest, makeLoadTile(tiles),
+      );
+      expect(results).toHaveLength(9);
+      // All should come from the city tile
+      for (const r of results) {
+        expect(r.tile_key).toBe("city:paris");
+      }
+    });
+
+    it("falls back to geohash tiles when outside all cities", async () => {
+      const { manifest, tiles } = buildCityZoneTiles();
+      // Query from NYC
+      const results = await queryNearest(
+        40.7128, -74.006, 1,
+        manifest, makeLoadTile(tiles),
+      );
+      expect(results.length).toBeGreaterThan(0);
+      expect(results[0]!.tile_key).toBe("dr5r");
+      expect(results[0]!.point.id).toBe("nyc-1");
+    });
+
+    it("works with a v1 manifest (no cities field)", async () => {
+      const { manifest, tiles } = buildTestTiles();
+      // v1 manifests don't have cities — should work as before
+      expect(manifest.version).toBe(1);
+      expect(manifest.cities).toBeUndefined();
+      const results = await queryNearest(
+        48.8566, 2.3522, 5,
+        manifest, makeLoadTile(tiles),
+      );
+      expect(results.length).toBeGreaterThan(0);
     });
   });
 });
