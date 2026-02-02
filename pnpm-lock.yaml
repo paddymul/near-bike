@@ -17,9 +17,18 @@ importers:
       geokdbush:
         specifier: ^2.0.1
         version: 2.0.1
+      hyparquet:
+        specifier: ^1.24.1
+        version: 1.24.1
+      hyparquet-writer:
+        specifier: ^0.12.0
+        version: 0.12.0
       kdbush:
         specifier: ^4.0.2
         version: 4.0.2
+      sql.js:
+        specifier: ^1.13.0
+        version: 1.13.0
       tsx:
         specifier: ^4.21.0
         version: 4.21.0
@@ -801,6 +810,12 @@ packages:
   get-tsconfig@4.13.1:
     resolution: {integrity: sha512-EoY1N2xCn44xU6750Sx7OjOIT59FkmstNc3X6y5xpz7D5cBtZRe/3pSlTkDJgqsOk3WwZPkWfonhhUJfttQo3w==}
 
+  hyparquet-writer@0.12.0:
+    resolution: {integrity: sha512-HpklbNdmtHgnUXJd10jo1v30oU8gmDhHaIra72wum8zrjVKj/AKOSiPrMtFph3X4ChxiRAUtMfeXnc4CcUM4Tw==}
+
+  hyparquet@1.24.1:
+    resolution: {integrity: sha512-t8mZwSrV7BFhJ0HuXK2dARkPIGqTMfIYmNa2ZhbTIwH/OLFwfNQmXGz1TzCSuX+Nu46KVgmHplc14COq/sMcfA==}
+
   kdbush@4.0.2:
     resolution: {integrity: sha512-WbCVYJ27Sz8zi9Q7Q0xHC+05iwkm3Znipc2XTlrnJbsHMYktW4hPhXUE8Ys1engBrvffoSCqbil1JQAa7clRpA==}
 
@@ -864,6 +879,9 @@ packages:
   source-map-js@1.2.1:
     resolution: {integrity: sha512-UXWMKhLOwVKb728IUtQPXxfYU+usdybtUrK/8uGE8CQMvrhOpwvzDBwj0QhSL7MQc7vIsISBG8VQ8+IDQxpfQA==}
     engines: {node: '>=0.10.0'}
+
+  sql.js@1.13.0:
+    resolution: {integrity: sha512-RJbVP1HRDlUUXahJ7VMTcu9Rm1Nzw+EBpoPr94vnbD4LwR715F3CcxE2G2k45PewcaZ57pjetYa+LoSJLAASgA==}
 
   stackback@0.0.2:
     resolution: {integrity: sha512-1XMJE5fQo1jGH6Y/7ebnwPOBEkIEnT4QF32d5R1+VXdXveM0IBMJt8zfaxX1P3QhVwrYe+576+jkANtSS2mBbw==}
@@ -1565,6 +1583,12 @@ snapshots:
     dependencies:
       resolve-pkg-maps: 1.0.0
 
+  hyparquet-writer@0.12.0:
+    dependencies:
+      hyparquet: 1.24.1
+
+  hyparquet@1.24.1: {}
+
   kdbush@4.0.2: {}
 
   kleur@4.1.5: {}
@@ -1672,6 +1696,8 @@ snapshots:
   siginfo@2.0.0: {}
 
   source-map-js@1.2.1: {}
+
+  sql.js@1.13.0: {}
 
   stackback@0.0.2: {}
 
