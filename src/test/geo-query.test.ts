@@ -2,9 +2,16 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SystemStationData, TileManifest } from "../types/gbfs.js";
-import { extractPoints, assignPointsToTiles, buildTile, buildManifest } from "../lib/geo-tile.js";
+import type { SystemStationData } from "../types/gbfs.js";
+import {
+  extractPoints,
+  buildTile,
+  buildBoxIndex,
+  parseBoxIndex,
+} from "../lib/geo-tile.js";
+import { assignPointsToBoxes, computeBoxBbox, computeCentroid } from "../lib/box-assign.js";
 import { queryNearest } from "../lib/geo-query.js";
+import type { BoxIndex } from "../lib/geo-query.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = resolve(__dirname, "fixtures");
@@ -16,26 +23,27 @@ function loadJsonFixture<T>(name: string): T {
 const stationData = loadJsonFixture<SystemStationData>("station-data-geo.json");
 
 /**
- * Build a tile map and binary tiles from station data for use in tests.
+ * Build boxes, binary tiles, and a box-index from station data for tests.
  */
-function buildTestTiles(splitThreshold = 2000) {
+function buildTestEnv(targetSize = 5000) {
   const points = extractPoints(stationData);
-  const tileMap = assignPointsToTiles(points, splitThreshold);
-  const manifest = buildManifest(tileMap);
+  const boxes = assignPointsToBoxes(points, targetSize);
 
-  // Build binary tiles
   const tiles = new Map<string, ArrayBuffer>();
-  for (const [key, pts] of tileMap.entries()) {
-    if (pts.length > 0) {
-      tiles.set(key, buildTile(pts));
+  for (const box of boxes) {
+    if (box.points.length > 0) {
+      tiles.set(box.boxId, buildTile(box.points));
     }
   }
 
-  return { manifest, tiles, points };
+  const boxIndexBuf = buildBoxIndex(boxes);
+  const boxIndex = parseBoxIndex(boxIndexBuf);
+
+  return { boxIndex, tiles, points, boxes };
 }
 
 /**
- * Create a loadTile function that reads from our in-memory tile map.
+ * Create a loadTile function that reads from an in-memory tile map.
  */
 function makeLoadTile(tiles: Map<string, ArrayBuffer>) {
   return async (key: string): Promise<ArrayBuffer | null> => {
@@ -46,20 +54,17 @@ function makeLoadTile(tiles: Map<string, ArrayBuffer>) {
 describe("queryNearest", () => {
   describe("basic queries", () => {
     it("finds the nearest point to a query location", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      // Query near Hôtel de Ville (48.8566, 2.3522) — should find it as closest
-      const results = await queryNearest(48.8566, 2.3522, 1, manifest, makeLoadTile(tiles));
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 1, boxIndex, makeLoadTile(tiles));
       expect(results).toHaveLength(1);
       expect(results[0]!.distance_km).toBeCloseTo(0, 0);
-      // Should be Hôtel de Ville or very close point
-      expect(results[0]!.point.system_id).toBe("test_paris");
+      expect(results[0]!.system_id).toBe("test_paris");
     });
 
     it("finds k=5 nearest points", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 5, manifest, makeLoadTile(tiles));
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 5, boxIndex, makeLoadTile(tiles));
       expect(results).toHaveLength(5);
-      // Results should be sorted by distance
       for (let i = 1; i < results.length; i++) {
         expect(results[i]!.distance_km).toBeGreaterThanOrEqual(
           results[i - 1]!.distance_km,
@@ -68,21 +73,20 @@ describe("queryNearest", () => {
     });
 
     it("returns all 9 points when k=9", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 9, manifest, makeLoadTile(tiles));
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 9, boxIndex, makeLoadTile(tiles));
       expect(results).toHaveLength(9);
     });
 
     it("returns all available points when k exceeds total", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 100, manifest, makeLoadTile(tiles));
-      // Should return all 9 points, not error
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 100, boxIndex, makeLoadTile(tiles));
       expect(results).toHaveLength(9);
     });
 
     it("returns results sorted by distance", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 9, manifest, makeLoadTile(tiles));
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 9, boxIndex, makeLoadTile(tiles));
       for (let i = 1; i < results.length; i++) {
         expect(results[i]!.distance_km).toBeGreaterThanOrEqual(
           results[i - 1]!.distance_km,
@@ -93,45 +97,42 @@ describe("queryNearest", () => {
 
   describe("result content", () => {
     it("includes point metadata in results", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 9, manifest, makeLoadTile(tiles));
-      // Find a specific station in results
-      const chatelet = results.find((r) => r.point.id === "paris-001");
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 9, boxIndex, makeLoadTile(tiles));
+      const chatelet = results.find((r) => r.name === "Châtelet");
       expect(chatelet).toBeDefined();
-      expect(chatelet!.point.name).toBe("Châtelet");
-      expect(chatelet!.point.system_id).toBe("test_paris");
-      expect(chatelet!.point.type).toBe("station");
+      expect(chatelet!.system_id).toBe("test_paris");
+      expect(chatelet!.type).toBe("station");
+      expect(typeof chatelet!.id).toBe("number");
     });
 
     it("includes both stations and vehicles in results", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 9, manifest, makeLoadTile(tiles));
-      const types = new Set(results.map((r) => r.point.type));
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 9, boxIndex, makeLoadTile(tiles));
+      const types = new Set(results.map((r) => r.type));
       expect(types.has("station")).toBe(true);
       expect(types.has("vehicle")).toBe(true);
     });
 
     it("includes tile_key in each result", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 3, manifest, makeLoadTile(tiles));
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 3, boxIndex, makeLoadTile(tiles));
       for (const r of results) {
         expect(r.tile_key).toBeTruthy();
         expect(typeof r.tile_key).toBe("string");
+        expect(r.tile_key.startsWith("box-")).toBe(true);
       }
     });
 
     it("reports distances in kilometers", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      // Query from exact location of Hôtel de Ville
-      const results = await queryNearest(48.8566, 2.3522, 1, manifest, makeLoadTile(tiles));
-      // Closest should be very near (within 0.1 km)
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 1, boxIndex, makeLoadTile(tiles));
       expect(results[0]!.distance_km).toBeLessThan(0.1);
     });
 
     it("reports reasonable distances for nearby points", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 9, manifest, makeLoadTile(tiles));
-      // All Paris points are within ~3km of each other
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 9, boxIndex, makeLoadTile(tiles));
       for (const r of results) {
         expect(r.distance_km).toBeLessThan(3);
       }
@@ -139,173 +140,107 @@ describe("queryNearest", () => {
   });
 
   describe("edge cases", () => {
-    it("handles query at null island (0, 0) far from all data", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(0, 0, 5, manifest, makeLoadTile(tiles));
-      // May return empty or far-away results depending on neighbor tile existence
-      // All results should be very far away (Paris is ~5500km from null island)
+    it("returns results when querying far from all data (closest-center fallback)", async () => {
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(0, 0, 5, boxIndex, makeLoadTile(tiles));
+      expect(results.length).toBeGreaterThan(0);
       for (const r of results) {
         expect(r.distance_km).toBeGreaterThan(1000);
       }
     });
 
-    it("returns empty array when no tiles exist for the query area", async () => {
-      // Build with only Paris data but query from middle of Pacific
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(0, -170, 5, manifest, makeLoadTile(tiles));
-      // Should return empty since no tiles exist anywhere near there and
-      // neighbor tiles won't have data either
-      expect(results).toHaveLength(0);
-    });
-
     it("handles k=0 gracefully", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      const results = await queryNearest(48.8566, 2.3522, 0, manifest, makeLoadTile(tiles));
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(48.8566, 2.3522, 0, boxIndex, makeLoadTile(tiles));
       expect(results).toHaveLength(0);
     });
 
     it("handles loadTile returning null (tile not found)", async () => {
-      const { manifest } = buildTestTiles();
-      // loadTile always returns null
+      const { boxIndex } = buildTestEnv();
       const loadTile = async (): Promise<ArrayBuffer | null> => null;
-      const results = await queryNearest(48.8566, 2.3522, 5, manifest, loadTile);
+      const results = await queryNearest(48.8566, 2.3522, 5, boxIndex, loadTile);
       expect(results).toHaveLength(0);
     });
 
-    it("works with split tiles (geohash-5 precision)", async () => {
-      // Force split with low threshold
-      const { manifest, tiles } = buildTestTiles(3);
-      const results = await queryNearest(48.8566, 2.3522, 5, manifest, makeLoadTile(tiles));
-      // Should still find points despite tile splitting
-      expect(results.length).toBeGreaterThan(0);
-      expect(results.length).toBeLessThanOrEqual(9);
+    it("handles empty box-index", async () => {
+      const emptyBuf = buildBoxIndex([]);
+      const emptyIndex = parseBoxIndex(emptyBuf);
+      const results = await queryNearest(
+        48.8566, 2.3522, 5,
+        emptyIndex,
+        async () => null,
+      );
+      expect(results).toHaveLength(0);
     });
   });
 
-  describe("multi-tile queries", () => {
-    it("merges results from multiple tiles correctly", async () => {
-      // Build tiles with points in different geohash cells
-      const parisPoint = { lat: 48.8566, lon: 2.3522, id: "p1", system_id: "sys_a", name: "Paris", type: "station" as const, capacity: 10 };
-      const nycPoint = { lat: 40.7128, lon: -74.006, id: "n1", system_id: "sys_b", name: "NYC", type: "station" as const, capacity: 20 };
-      const dublinPoint = { lat: 53.3498, lon: -6.2603, id: "d1", system_id: "sys_c", name: "Dublin", type: "station" as const, capacity: 15 };
+  describe("bbox containment and overlap routing", () => {
+    it("resolves to the correct box when query is inside bbox", async () => {
+      const parisPoint = { lat: 48.8566, lon: 2.3522, id: "p1", system_id: "paris", name: "Paris", type: "station" as const, capacity: 10 };
+      const nycPoint = { lat: 40.7128, lon: -74.006, id: "n1", system_id: "nyc", name: "NYC", type: "station" as const, capacity: 20 };
 
-      const points = [parisPoint, nycPoint, dublinPoint];
-      const tileMap = assignPointsToTiles(points);
-      const manifest = buildManifest(tileMap);
+      const boxes = assignPointsToBoxes([parisPoint, nycPoint], 5000);
       const tiles = new Map<string, ArrayBuffer>();
-      for (const [key, pts] of tileMap.entries()) {
-        tiles.set(key, buildTile(pts));
+      for (const box of boxes) {
+        tiles.set(box.boxId, buildTile(box.points));
       }
+      const boxIndex = parseBoxIndex(buildBoxIndex(boxes));
 
-      // Query from Paris — should find Paris first, then others may or may not appear
-      // depending on neighbor tile logic
-      const results = await queryNearest(48.8566, 2.3522, 3, manifest, makeLoadTile(tiles));
-      expect(results.length).toBeGreaterThan(0);
-      expect(results[0]!.point.id).toBe("p1");
+      const results = await queryNearest(48.8566, 2.3522, 1, boxIndex, makeLoadTile(tiles));
+      expect(results).toHaveLength(1);
+      expect(results[0]!.name).toBe("Paris");
       expect(results[0]!.distance_km).toBeLessThan(0.01);
+
+      const nycResults = await queryNearest(40.7128, -74.006, 1, boxIndex, makeLoadTile(tiles));
+      expect(nycResults).toHaveLength(1);
+      expect(nycResults[0]!.name).toBe("NYC");
     });
 
-    it("tracks which tile each result came from", async () => {
-      const { manifest, tiles } = buildTestTiles(3); // force split
-      const results = await queryNearest(48.8566, 2.3522, 9, manifest, makeLoadTile(tiles));
-      for (const r of results) {
-        // tile_key should be a valid key in the manifest
-        const entry = manifest.tiles[r.tile_key];
-        expect(entry).toBeDefined();
-      }
-    });
-  });
+    it("picks closest-center box when query is in overlapping bboxes", async () => {
+      const pointsA = [
+        { lat: 48.85, lon: 2.35, id: "a1", system_id: "sys_a", name: "A1", type: "station" as const },
+        { lat: 48.86, lon: 2.36, id: "a2", system_id: "sys_a", name: "A2", type: "station" as const },
+      ];
+      const pointsB = [
+        { lat: 48.87, lon: 2.37, id: "b1", system_id: "sys_b", name: "B1", type: "station" as const },
+        { lat: 48.88, lon: 2.38, id: "b2", system_id: "sys_b", name: "B2", type: "station" as const },
+      ];
 
-  describe("city zone queries", () => {
-    /**
-     * Build a v2 manifest with a city zone containing all Paris test points,
-     * plus a separate geohash tile for a NYC point.
-     */
-    function buildCityZoneTiles() {
-      const points = extractPoints(stationData);
-      // Build one city tile with all Paris points
-      const cityTileBuffer = buildTile(points);
+      // Build box assignments manually with overlapping bboxes
+      const boxesInput = [
+        {
+          boxId: "box-001",
+          points: pointsA,
+          bbox: { minLat: 48.84, maxLat: 48.87, minLon: 2.34, maxLon: 2.37 },
+          center: computeCentroid(pointsA),
+          systems: ["sys_a"],
+        },
+        {
+          boxId: "box-002",
+          points: pointsB,
+          bbox: { minLat: 48.86, maxLat: 48.89, minLon: 2.36, maxLon: 2.39 },
+          center: computeCentroid(pointsB),
+          systems: ["sys_b"],
+        },
+      ];
+
       const tiles = new Map<string, ArrayBuffer>();
-      tiles.set("city:paris", cityTileBuffer);
+      tiles.set("box-001", buildTile(pointsA));
+      tiles.set("box-002", buildTile(pointsB));
+      const boxIndex = parseBoxIndex(buildBoxIndex(boxesInput));
 
-      // Also build a regular geohash tile with a NYC point
-      const nycPoint = {
-        lat: 40.7128,
-        lon: -74.006,
-        id: "nyc-1",
-        system_id: "nyc_bikes",
-        name: "Times Square",
-        type: "station" as const,
-        capacity: 50,
-      };
-      tiles.set("dr5r", buildTile([nycPoint]));
+      // Query closer to box-001's center
+      const results = await queryNearest(48.855, 2.355, 1, boxIndex, makeLoadTile(tiles));
+      expect(results[0]!.tile_key).toBe("box-001");
 
-      const manifest: TileManifest = {
-        version: 2,
-        built_at: "2026-02-02T00:00:00.000Z",
-        total_points: 10,
-        total_tiles: 2,
-        cities: {
-          "city:paris": {
-            label: "Paris",
-            bbox: { minLat: 48.84, maxLat: 48.88, minLon: 2.33, maxLon: 2.38 },
-            count: 9,
-            gh4Cells: ["u09t", "u09w"],
-          },
-        },
-        tiles: {
-          dr5r: { count: 1 },
-        },
-      };
-
-      return { manifest, tiles };
-    }
-
-    it("finds results from a city zone tile", async () => {
-      const { manifest, tiles } = buildCityZoneTiles();
-      const results = await queryNearest(
-        48.8566, 2.3522, 5,
-        manifest, makeLoadTile(tiles),
-      );
-      expect(results.length).toBeGreaterThan(0);
-      expect(results[0]!.tile_key).toBe("city:paris");
-      expect(results[0]!.point.system_id).toBe("test_paris");
+      // Query closer to box-002's center
+      const results2 = await queryNearest(48.875, 2.375, 1, boxIndex, makeLoadTile(tiles));
+      expect(results2[0]!.tile_key).toBe("box-002");
     });
 
-    it("returns all city zone points when k is large", async () => {
-      const { manifest, tiles } = buildCityZoneTiles();
-      const results = await queryNearest(
-        48.8566, 2.3522, 9,
-        manifest, makeLoadTile(tiles),
-      );
-      expect(results).toHaveLength(9);
-      // All should come from the city tile
-      for (const r of results) {
-        expect(r.tile_key).toBe("city:paris");
-      }
-    });
-
-    it("falls back to geohash tiles when outside all cities", async () => {
-      const { manifest, tiles } = buildCityZoneTiles();
-      // Query from NYC
-      const results = await queryNearest(
-        40.7128, -74.006, 1,
-        manifest, makeLoadTile(tiles),
-      );
-      expect(results.length).toBeGreaterThan(0);
-      expect(results[0]!.tile_key).toBe("dr5r");
-      expect(results[0]!.point.id).toBe("nyc-1");
-    });
-
-    it("works with a v1 manifest (no cities field)", async () => {
-      const { manifest, tiles } = buildTestTiles();
-      // v1 manifests don't have cities — should work as before
-      expect(manifest.version).toBe(1);
-      expect(manifest.cities).toBeUndefined();
-      const results = await queryNearest(
-        48.8566, 2.3522, 5,
-        manifest, makeLoadTile(tiles),
-      );
+    it("falls back to closest-center when outside all boxes", async () => {
+      const { boxIndex, tiles } = buildTestEnv();
+      const results = await queryNearest(0, -170, 5, boxIndex, makeLoadTile(tiles));
       expect(results.length).toBeGreaterThan(0);
     });
   });

@@ -137,13 +137,38 @@ export interface StationPoint {
   capacity?: number;
 }
 
-/** Compact metadata stored alongside the kdbush index in each tile. */
+/**
+ * Compact per-point metadata stored in each tile.
+ *
+ * Uses numeric indices into string tables (systems[], types[]) to avoid
+ * repeating long system_id and type strings for every point.
+ *
+ *   i:    sequential integer ID (index within the tile, acts as point identity)
+ *   s:    index into the tile's systems[] table
+ *   t:    index into the tile's types[] table (0 = "station", 1 = "vehicle")
+ *   name: human-readable station/vehicle name
+ *   cap?: station capacity (omitted for vehicles)
+ */
 export interface StationMeta {
-  id: string;
-  sys: string;
+  i: number;
+  s: number;
+  t: number;
   name: string;
-  type: "station" | "vehicle";
   cap?: number;
+}
+
+/**
+ * Top-level metadata object stored as JSON in each data tile.
+ *
+ * Contains string tables that compact per-point entries reference by index.
+ */
+export interface TileMetadata {
+  /** String table: system_id values referenced by StationMeta.s */
+  systems: string[];
+  /** String table: point type values referenced by StationMeta.t */
+  types: ("station" | "vehicle")[];
+  /** Per-point metadata (same order as kdbush point indices) */
+  points: StationMeta[];
 }
 
 /** Bounding box for a geographic region. */
@@ -154,27 +179,26 @@ export interface BBox {
   maxLon: number;
 }
 
-/** A city zone entry in the v2 manifest. */
-export interface CityManifestEntry {
-  label: string;
+/** Metadata for a single box in the box-index tile. */
+export interface BoxIndexMeta {
+  /** Box tile key, e.g. "box-001" */
+  box: string;
+  /** Bounding box for containment checks */
   bbox: BBox;
-  count: number;
-  gh4Cells: string[];
-}
-
-/** Manifest mapping tile keys to their metadata. */
-export interface TileManifest {
-  version: number;
-  built_at: string;
-  total_points: number;
-  total_tiles: number;
-  cities?: Record<string, CityManifestEntry>;
-  tiles: Record<string, { count?: number; split?: true; children?: string[] }>;
+  /** Point count in this box */
+  n: number;
 }
 
 /** A single result from a nearest-neighbor query. */
 export interface NearestResult {
-  point: StationPoint;
+  lat: number;
+  lon: number;
+  /** Sequential point index within the tile (not the original GBFS station_id). */
+  id: number;
+  system_id: string;
+  name: string;
+  type: "station" | "vehicle";
+  capacity?: number;
   distance_km: number;
   tile_key: string;
 }

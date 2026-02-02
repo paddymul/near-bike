@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { queryNearest } from "../lib/geo-query.js";
-import type { TileManifest } from "../types/gbfs.js";
+import { parseBoxIndex } from "../lib/geo-tile.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, "../..");
@@ -60,29 +60,27 @@ function parseArgs() {
 async function main() {
   const { lat, lon, k } = parseArgs();
 
-  // Load manifest
-  let manifest: TileManifest;
+  // Load box-index
+  let boxIndex: ReturnType<typeof parseBoxIndex>;
   try {
-    manifest = JSON.parse(
-      readFileSync(resolve(TILES_DIR, "manifest.json"), "utf-8"),
-    ) as TileManifest;
+    const buf = readFileSync(resolve(TILES_DIR, "box-index.bin"));
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    boxIndex = parseBoxIndex(ab);
   } catch {
-    console.error(`No tile manifest found at ${TILES_DIR}/manifest.json`);
+    console.error(`No box-index found at ${TILES_DIR}/box-index.bin`);
     console.error("Run build-tiles first to build the geo-index.");
     process.exit(1);
   }
 
   console.log(`Querying nearest to (${lat}, ${lon}) with k=${k}…`);
   console.log(
-    `Loaded manifest: ${manifest.total_tiles.toLocaleString()} tiles, ${manifest.total_points.toLocaleString()} points`,
+    `Loaded box-index: ${boxIndex.metadata.length} boxes`,
   );
 
   // loadTile reads from disk
-  // City tile keys use "city:" prefix — filenames use dashes instead of colons
   const loadTile = async (key: string): Promise<ArrayBuffer | null> => {
     try {
-      const safeKey = key.replace(/:/g, "-");
-      const buffer = readFileSync(resolve(TILES_DIR, `${safeKey}.bin`));
+      const buffer = readFileSync(resolve(TILES_DIR, `${key}.bin`));
       // Convert Node Buffer to ArrayBuffer
       return buffer.buffer.slice(
         buffer.byteOffset,
@@ -94,7 +92,7 @@ async function main() {
   };
 
   const start = performance.now();
-  const results = await queryNearest(lat, lon, k, manifest, loadTile);
+  const results = await queryNearest(lat, lon, k, boxIndex, loadTile);
   const elapsed = performance.now() - start;
 
   if (results.length === 0) {
@@ -115,15 +113,15 @@ async function main() {
       r.distance_km < 1
         ? `${(r.distance_km * 1000).toFixed(0)} m`
         : `${r.distance_km.toFixed(2)} km`;
-    const cap = r.point.capacity !== undefined ? String(r.point.capacity) : "—";
+    const cap = r.capacity !== undefined ? String(r.capacity) : "—";
     const displayName = String(
-      r.point.type === "vehicle"
-        ? `(dockless: ${r.point.id ?? "unknown"})`
-        : (r.point.name || r.point.id || "unknown"),
+      r.type === "vehicle"
+        ? `(dockless: #${r.id})`
+        : (r.name || `#${r.id}`),
     );
-    const sysId = String(r.point.system_id ?? "").slice(0, 20).padEnd(20);
+    const sysId = String(r.system_id ?? "").slice(0, 20).padEnd(20);
     const nameCol = displayName.slice(0, 30).padEnd(30);
-    const typeCol = String(r.point.type ?? "").padEnd(8);
+    const typeCol = String(r.type ?? "").padEnd(8);
 
     console.log(
       `  ${String(i + 1).padStart(3)}  ${dist.padEnd(10)}  ${sysId}  ${nameCol}  ${typeCol}  ${cap}`,

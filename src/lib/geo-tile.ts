@@ -1,8 +1,7 @@
 /**
  * Geo-tile building and serialization.
  *
- * Extracts geographic points from GBFS station data, assigns them to
- * geohash-based tiles with adaptive splitting, and serializes/deserializes
+ * Extracts geographic points from GBFS station data and serializes/deserializes
  * binary tile blobs containing a kdbush spatial index + JSON metadata.
  *
  * Binary tile format:
@@ -14,19 +13,19 @@
  *   [KDBUSH DATA: variable, starts at offset 12]
  *     Raw kdbush ArrayBuffer
  *   [METADATA: variable, starts at offset M]
- *     JSON-encoded array of StationMeta objects (UTF-8)
+ *     JSON-encoded TileMetadata object (UTF-8):
+ *       { systems: string[], types: string[], points: StationMeta[] }
  */
 
 import KDBush from "kdbush";
-import { encodeGeohash } from "./geohash.js";
 import type {
   SystemStationData,
   StationPoint,
   StationMeta,
-  TileManifest,
-  CityManifestEntry,
+  TileMetadata,
+  BoxIndexMeta,
 } from "../types/gbfs.js";
-import type { DetectedCityZone } from "./city-zones.js";
+import type { BoxAssignment } from "./box-assign.js";
 
 /**
  * Coerce a station name to a string.
@@ -118,61 +117,12 @@ export function extractPoints(data: SystemStationData): StationPoint[] {
 }
 
 /**
- * Assign points to geohash-based tile keys.
- *
- * Uses adaptive precision:
- * - Default: geohash-4 (~40km cells)
- * - If a geohash-4 cell exceeds splitThreshold, split into geohash-5 (~5km cells)
- *
- * @param points Array of StationPoint objects
- * @param splitThreshold Max points before splitting to geohash-5 (default 2000)
- * @returns Map of tile key → array of points in that tile
- */
-export function assignPointsToTiles(
-  points: StationPoint[],
-  splitThreshold = 2000,
-): Map<string, StationPoint[]> {
-  // Phase 1: Assign all points to geohash-4 buckets
-  const gh4Buckets = new Map<string, StationPoint[]>();
-  for (const point of points) {
-    const key = encodeGeohash(point.lat, point.lon, 4);
-    let bucket = gh4Buckets.get(key);
-    if (!bucket) {
-      bucket = [];
-      gh4Buckets.set(key, bucket);
-    }
-    bucket.push(point);
-  }
-
-  // Phase 2: Split oversized buckets to geohash-5
-  const result = new Map<string, StationPoint[]>();
-  for (const [key, bucket] of gh4Buckets) {
-    if (bucket.length <= splitThreshold) {
-      result.set(key, bucket);
-    } else {
-      // Split into geohash-5 sub-buckets
-      for (const point of bucket) {
-        const subKey = encodeGeohash(point.lat, point.lon, 5);
-        let subBucket = result.get(subKey);
-        if (!subBucket) {
-          subBucket = [];
-          result.set(subKey, subBucket);
-        }
-        subBucket.push(point);
-      }
-    }
-  }
-
-  return result;
-}
-
-/**
  * Build a binary tile blob from an array of points.
  *
  * The tile contains:
  * 1. A 12-byte header
  * 2. A kdbush spatial index (raw ArrayBuffer)
- * 3. JSON-encoded metadata array
+ * 3. JSON-encoded TileMetadata (string tables + compact per-point entries)
  *
  * Points are indexed by (lon, lat) — kdbush uses (x, y) = (lon, lat),
  * which matches geokdbush.around(index, lon, lat, k).
@@ -188,13 +138,23 @@ export function buildTile(points: StationPoint[]): ArrayBuffer {
   }
   index.finish();
 
-  // Build metadata array (same order as kdbush point indices)
-  const metadata: StationMeta[] = points.map((p) => {
+  // Build string tables
+  const systemSet = new Map<string, number>();
+  const typeSet = new Map<string, number>();
+  for (const p of points) {
+    if (!systemSet.has(p.system_id)) systemSet.set(p.system_id, systemSet.size);
+    if (!typeSet.has(p.type)) typeSet.set(p.type, typeSet.size);
+  }
+  const systems = Array.from(systemSet.keys());
+  const types = Array.from(typeSet.keys()) as ("station" | "vehicle")[];
+
+  // Build compact per-point metadata (same order as kdbush point indices)
+  const metaPoints: StationMeta[] = points.map((p, idx) => {
     const meta: StationMeta = {
-      id: p.id,
-      sys: p.system_id,
+      i: idx,
+      s: systemSet.get(p.system_id)!,
+      t: typeSet.get(p.type)!,
       name: p.name,
-      type: p.type,
     };
     if (p.capacity !== undefined) {
       meta.cap = p.capacity;
@@ -202,7 +162,8 @@ export function buildTile(points: StationPoint[]): ArrayBuffer {
     return meta;
   });
 
-  const metadataJson = JSON.stringify(metadata);
+  const tileMetadata: TileMetadata = { systems, types, points: metaPoints };
+  const metadataJson = JSON.stringify(tileMetadata);
   const metadataBytes = new TextEncoder().encode(metadataJson);
 
   // kdbush stores its data in index.data (ArrayBuffer)
@@ -234,14 +195,14 @@ export function buildTile(points: StationPoint[]): ArrayBuffer {
 }
 
 /**
- * Parse a binary tile blob back into a kdbush index and metadata array.
+ * Parse a binary tile blob back into a kdbush index and tile metadata.
  *
  * @param buffer ArrayBuffer containing the binary tile
- * @returns The kdbush index and metadata array
+ * @returns The kdbush index and TileMetadata (string tables + per-point entries)
  */
 export function parseTile(buffer: ArrayBuffer): {
   index: KDBush;
-  metadata: StationMeta[];
+  metadata: TileMetadata;
 } {
   const view = new DataView(buffer);
 
@@ -277,84 +238,102 @@ export function parseTile(buffer: ArrayBuffer): {
     buffer.byteLength - metadataOffset,
   );
   const metadataJson = new TextDecoder().decode(metadataBytes);
-  const metadata = JSON.parse(metadataJson) as StationMeta[];
+  const metadata = JSON.parse(metadataJson) as TileMetadata;
 
   return { index, metadata };
 }
 
 /**
- * Build a tile manifest from a tile assignment map.
+ * Build a box-index tile: a small KDBush of box center-points + BoxIndexMeta[].
  *
- * v1 format (no city zones): geohash-5 sub-tiles get `split: true` markers.
- * v2 format (with city zones): cities section + `children` arrays for remaining splits.
+ * Uses the same binary format as data tiles (12-byte header + kdbush + JSON metadata),
+ * but the indexed points are box centers and the metadata entries are BoxIndexMeta.
  *
- * @param tileMap Map of tile key → array of points (geohash tiles only, not city tiles)
- * @param cityZones Optional array of detected city zones (triggers v2 format)
- * @returns TileManifest object
+ * @param boxes Array of BoxAssignment objects from assignPointsToBoxes()
+ * @returns ArrayBuffer containing the box-index tile
  */
-export function buildManifest(
-  tileMap: Map<string, StationPoint[]>,
-  cityZones?: DetectedCityZone[],
-): TileManifest {
-  const isV2 = cityZones !== undefined;
-  const tiles: Record<string, { count?: number; split?: true; children?: string[] }> = {};
-  let totalPoints = 0;
-  let totalTiles = 0;
-  const splitParents = new Map<string, string[]>(); // parent → children
+export function buildBoxIndex(boxes: BoxAssignment[]): ArrayBuffer {
+  const index = new KDBush(boxes.length);
+  for (const box of boxes) {
+    index.add(box.center.lon, box.center.lat); // x=lon, y=lat
+  }
+  index.finish();
 
-  for (const [key, points] of tileMap) {
-    tiles[key] = { count: points.length };
-    totalPoints += points.length;
-    totalTiles++;
+  const metadata: BoxIndexMeta[] = boxes.map((box) => ({
+    box: box.boxId,
+    bbox: box.bbox,
+    n: box.points.length,
+  }));
 
-    // If this is a geohash-5 key, track the parent
-    if (key.length === 5) {
-      const parent = key.slice(0, 4);
-      let children = splitParents.get(parent);
-      if (!children) {
-        children = [];
-        splitParents.set(parent, children);
-      }
-      children.push(key);
-    }
+  const metadataJson = JSON.stringify(metadata);
+  const metadataBytes = new TextEncoder().encode(metadataJson);
+
+  const kdbushData = index.data;
+  const metadataOffset = HEADER_SIZE + kdbushData.byteLength;
+  const totalSize = metadataOffset + metadataBytes.byteLength;
+
+  const buffer = new ArrayBuffer(totalSize);
+  const view = new DataView(buffer);
+
+  view.setUint16(0, TILE_MAGIC);
+  view.setUint16(2, TILE_VERSION);
+  view.setUint32(4, boxes.length);
+  view.setUint32(8, metadataOffset);
+
+  new Uint8Array(buffer, HEADER_SIZE, kdbushData.byteLength).set(
+    new Uint8Array(kdbushData),
+  );
+  new Uint8Array(buffer, metadataOffset, metadataBytes.byteLength).set(
+    metadataBytes,
+  );
+
+  return buffer;
+}
+
+/**
+ * Parse a box-index tile back into a kdbush index and BoxIndexMeta array.
+ *
+ * The binary format is identical to data tiles — only the metadata type differs.
+ *
+ * @param buffer ArrayBuffer containing the box-index tile
+ * @returns The kdbush index and BoxIndexMeta array
+ */
+export function parseBoxIndex(buffer: ArrayBuffer): {
+  index: KDBush;
+  metadata: BoxIndexMeta[];
+} {
+  const view = new DataView(buffer);
+
+  const magic = view.getUint16(0);
+  if (magic !== TILE_MAGIC) {
+    throw new Error(
+      `Invalid tile: expected magic 0x${TILE_MAGIC.toString(16)}, got 0x${magic.toString(16)}`,
+    );
   }
 
-  // Add split markers / children arrays for parent cells
-  for (const [parent, children] of splitParents) {
-    if (isV2) {
-      tiles[parent] = { children };
-    } else {
-      tiles[parent] = { split: true };
-    }
+  const version = view.getUint16(2);
+  if (version !== TILE_VERSION) {
+    throw new Error(
+      `Unsupported tile version: expected ${TILE_VERSION}, got ${version}`,
+    );
   }
 
-  // Build cities section for v2
-  let cities: Record<string, CityManifestEntry> | undefined;
-  if (isV2 && cityZones && cityZones.length > 0) {
-    cities = {};
-    for (const zone of cityZones) {
-      cities[zone.key] = {
-        label: zone.label,
-        bbox: zone.bbox,
-        count: zone.count,
-        gh4Cells: zone.gh4Cells,
-      };
-      totalPoints += zone.count;
-      totalTiles++;
-    }
-  }
+  const metadataOffset = view.getUint32(8);
 
-  const manifest: TileManifest = {
-    version: isV2 ? 2 : 1,
-    built_at: new Date().toISOString(),
-    total_points: totalPoints,
-    total_tiles: totalTiles,
-    tiles,
-  };
+  const kdbushLength = metadataOffset - HEADER_SIZE;
+  const kdbushBuffer = new ArrayBuffer(kdbushLength);
+  new Uint8Array(kdbushBuffer).set(
+    new Uint8Array(buffer, HEADER_SIZE, kdbushLength),
+  );
+  const index = KDBush.from(kdbushBuffer);
 
-  if (cities) {
-    manifest.cities = cities;
-  }
+  const metadataBytes = new Uint8Array(
+    buffer,
+    metadataOffset,
+    buffer.byteLength - metadataOffset,
+  );
+  const metadataJson = new TextDecoder().decode(metadataBytes);
+  const metadata = JSON.parse(metadataJson) as BoxIndexMeta[];
 
-  return manifest;
+  return { index, metadata };
 }
