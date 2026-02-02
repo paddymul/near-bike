@@ -1,0 +1,129 @@
+{
+  "system": {
+    "country_code": "FR",
+    "name": "Test Paris Bikes",
+    "location": "Paris, FR",
+    "system_id": "test_paris",
+    "url": "https://example.com",
+    "auto_discovery_url": "https://example.com/gbfs.json",
+    "supported_versions": ["2.3"],
+    "auth_info_url": null,
+    "auth_type": null,
+    "auth_param_name": null
+  },
+  "fetched_at": "2026-01-15T12:00:00.000Z",
+  "discovery": {
+    "last_updated": 1737000000,
+    "ttl": 60,
+    "version": "2.3",
+    "data": {
+      "en": {
+        "feeds": [
+          { "name": "station_information", "url": "https://example.com/station_information.json" },
+          { "name": "station_status", "url": "https://example.com/station_status.json" },
+          { "name": "free_bike_status", "url": "https://example.com/free_bike_status.json" }
+        ]
+      }
+    }
+  },
+  "station_information": {
+    "last_updated": 1737000000,
+    "ttl": 300,
+    "version": "2.3",
+    "data": {
+      "stations": [
+        {
+          "station_id": "paris-001",
+          "name": "Châtelet",
+          "lat": 48.8584,
+          "lon": 2.3478,
+          "capacity": 34
+        },
+        {
+          "station_id": "paris-002",
+          "name": "Hôtel de Ville",
+          "lat": 48.8566,
+          "lon": 2.3522,
+          "capacity": 28
+        },
+        {
+          "station_id": "paris-003",
+          "name": "Notre-Dame",
+          "lat": 48.8530,
+          "lon": 2.3499,
+          "capacity": 42
+        },
+        {
+          "station_id": "paris-004",
+          "name": "Louvre",
+          "lat": 48.8606,
+          "lon": 2.3376,
+          "capacity": 50
+        },
+        {
+          "station_id": "paris-005",
+          "name": "Bastille",
+          "lat": 48.8533,
+          "lon": 2.3692,
+          "capacity": 36
+        },
+        {
+          "station_id": "paris-006",
+          "name": "République",
+          "lat": 48.8674,
+          "lon": 2.3641,
+          "capacity": 25
+        }
+      ]
+    }
+  },
+  "station_status": {
+    "last_updated": 1737000000,
+    "ttl": 60,
+    "version": "2.3",
+    "data": {
+      "stations": [
+        { "station_id": "paris-001", "num_bikes_available": 12, "num_docks_available": 22, "is_installed": true, "is_renting": true, "is_returning": true },
+        { "station_id": "paris-002", "num_bikes_available": 8, "num_docks_available": 20, "is_installed": true, "is_renting": true, "is_returning": true },
+        { "station_id": "paris-003", "num_bikes_available": 25, "num_docks_available": 17, "is_installed": true, "is_renting": true, "is_returning": true },
+        { "station_id": "paris-004", "num_bikes_available": 3, "num_docks_available": 47, "is_installed": true, "is_renting": true, "is_returning": true },
+        { "station_id": "paris-005", "num_bikes_available": 18, "num_docks_available": 18, "is_installed": true, "is_renting": true, "is_returning": true },
+        { "station_id": "paris-006", "num_bikes_available": 0, "num_docks_available": 25, "is_installed": true, "is_renting": false, "is_returning": true }
+      ]
+    }
+  },
+  "free_bike_status": {
+    "last_updated": 1737000000,
+    "ttl": 60,
+    "version": "2.3",
+    "data": {
+      "bikes": [
+        {
+          "bike_id": "scooter-x1",
+          "lat": 48.8570,
+          "lon": 2.3510,
+          "is_reserved": false,
+          "is_disabled": false,
+          "vehicle_type_id": "e-scooter"
+        },
+        {
+          "bike_id": "ebike-y2",
+          "lat": 48.8612,
+          "lon": 2.3400,
+          "is_reserved": false,
+          "is_disabled": false,
+          "vehicle_type_id": "e-bike"
+        },
+        {
+          "bike_id": "scooter-z3",
+          "lat": 48.8550,
+          "lon": 2.3600,
+          "is_reserved": true,
+          "is_disabled": false,
+          "vehicle_type_id": "e-scooter"
+        }
+      ]
+    }
+  },
+  "errors": []
+}
