@@ -180,6 +180,121 @@ pnpm build-tiles                                         # build geo-index from 
 pnpm query-nearest -- 48.8566 2.3522                     # find nearest bikes to the Eiffel Tower
 ```
 
+## Ingest pipeline
+
+The ingest pipeline automates fetching, scheduling, and compacting GBFS data across all 1,200+ systems. It replaces manual per-system fetching with a continuous batch process that tracks changes and stores time-series snapshots.
+
+### 1. Initialize the ingest database
+
+Reads `data/systems.json` and creates a SQLite metadata database at `data/ingest.db`. Populates a `system_config` table with all systems, skipping any that require authentication.
+
+```bash
+pnpm fetch-systems       # prerequisite: need the systems catalog
+pnpm ingest-init
+```
+
+### 2. Run the ingest loop
+
+Continuously fetches GBFS feeds for all enabled systems on a schedule. Each system is polled at a configurable interval (default 5 minutes). Only feeds whose content has changed (SHA-256 hash comparison) are written to disk.
+
+```bash
+# Continuous mode — runs until interrupted (Ctrl+C)
+pnpm ingest
+
+# Single pass — fetch everything due, then exit
+pnpm ingest -- --once
+
+# Filter to systems matching a substring
+pnpm ingest -- paris
+
+# Override the loop interval (seconds between scheduling checks)
+pnpm ingest -- --interval 60
+```
+
+**Scheduling**: Each system has three interval tiers — base (300s), rush (120s), and quiet (900s). Failing systems use exponential backoff based on consecutive failure count.
+
+**Change detection**: Every fetched feed is hashed with SHA-256. Snapshots are only written when content differs from the previous fetch, avoiding redundant storage.
+
+**Snapshots**: Changed feeds are written to time-bucketed directories:
+
+```
+data/snapshots/YYYY-MM-DD/HH-MM/{system_id}.{feed_type}.json
+```
+
+Feed types are `station_info`, `status`, and `vehicles`. Timestamps are rounded to 5-minute buckets.
+
+**Concurrency**: Fetches run with 20 parallel requests and a per-host delay of 1 second to avoid overwhelming any single GBFS provider.
+
+### 3. Check ingest health
+
+Shows a dashboard of pipeline stats — total systems, enabled count, recent errors, failing systems with consecutive failure counts, and top active systems by fetch count.
+
+```bash
+pnpm ingest-status
+```
+
+### 4. Compact snapshots to Parquet
+
+Converts raw JSON snapshots into compressed Parquet files for long-term storage. Extracts availability rows (station ID, bikes/docks available, timestamp) and station rows (name, capacity, lat/lon) into columnar format.
+
+```bash
+# Compact yesterday's snapshots (default)
+pnpm compact
+
+# Compact a specific date
+pnpm compact -- --date 2025-01-15
+
+# Compact all available dates
+pnpm compact -- --all
+
+# Keep raw JSON after compaction (default is to delete)
+pnpm compact -- --keep
+```
+
+Output:
+- `data/parquet/availability/{date}.parquet` — one file per day
+- `data/parquet/stations.parquet` — updated with latest station info
+
+### 5. Rebuild the spatial index
+
+Rebuilds geo-index tiles only when station data has changed. Computes a hash of all station files and compares it to the previous build. Skips the rebuild if nothing changed.
+
+```bash
+pnpm rebuild-index
+
+# Force rebuild even if data hasn't changed
+pnpm rebuild-index -- --force
+```
+
+### Ingest data flow
+
+```
+pnpm ingest (batch fetcher)
+  ├─ data/stations/{id}.json                              latest cached station data
+  ├─ data/snapshots/YYYY-MM-DD/HH-MM/{id}.{type}.json    time-series snapshots
+  └─ data/ingest.db                                       fetch logs + scheduling state
+
+pnpm compact
+  └─ data/parquet/availability/{date}.parquet              compressed history
+
+pnpm rebuild-index
+  └─ data/tiles/box-index.bin + box-NNN.bin               spatial index
+```
+
+### Bash batch scripts
+
+Two shell scripts are provided for one-off bulk fetching outside the ingest pipeline:
+
+- **`fetch-all-stations.bash`** — fetches station data for all ~1,700 systems in parallel (10 concurrent jobs via `xargs`)
+- **`fetch-all-availability.bash`** — sequentially refreshes availability for all fetched systems
+
+### Analysis scripts
+
+Python scripts in `scripts/` for analyzing the fetched data:
+
+- **`scripts/analyze-station-density.py`** — reports station/vehicle counts per system, bounding boxes, and geohash cell distribution at multiple precisions
+- **`scripts/identify-hotspots.py`** — maps the top 40 densest geohash-4 cells to their contributing systems with city breakdown
+
 ## Cloudflare Worker
 
 The same library functions are exposed as a Cloudflare Worker with KV caching.
