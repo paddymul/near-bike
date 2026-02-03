@@ -16,7 +16,7 @@
  *   GET /station/:system_id            — fetch full station data for a system
  *   GET /availability/:system_id       — refresh availability for a system
  *   GET /ingest/init                   — seed schedule entries from catalog
- *   GET /ingest/status                 — scheduling state summary
+ *   GET /ingest/status?format=html&n=  — ingest dashboard (JSON or HTML)
  *   GET /ingest/run?sync=true&limit=N  — fetch due systems inline (local dev)
  *   GET /planner/run?sync=true         — run planner + build tiles inline (local dev)
  *
@@ -38,6 +38,8 @@ import {
   landingPageHtml,
   nearbyPageHtml,
   errorPageHtml,
+  ingestStatusPageHtml,
+  type IngestStatusData,
 } from "./pages.js";
 import {
   listDueSystems,
@@ -45,10 +47,12 @@ import {
   getScheduleIndex,
   getScheduleEntry,
   type KVStore,
+  type ScheduleEntry,
 } from "../src/lib/kv-scheduling.js";
 import { handleIngestMessage, type IngestMessage } from "./ingest.js";
 import { runPlannerIfDirty, runPlanner, type TileBuildMessage } from "./planner.js";
 import { handleTileBuildMessage, buildSingleTile, rebuildBoxIndex } from "./tile-builder.js";
+import type { MetaBoxAssignment } from "../src/lib/box-assign-meta.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -91,6 +95,19 @@ function html(body: string, status = 200): Response {
     status,
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
+}
+
+/** Human-readable time ago string from an ISO timestamp. */
+function timeAgo(iso: string): string {
+  const ms = Date.now() - new Date(iso).getTime();
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h ago`;
 }
 
 /** Find a system by system_id in the catalog. */
@@ -312,33 +329,125 @@ async function handleIngestInit(env: Env): Promise<Response> {
   });
 }
 
-async function handleIngestStatus(env: Env): Promise<Response> {
+async function handleIngestStatus(env: Env, url: URL): Promise<Response> {
+  const n = Math.min(
+    Math.max(parseInt(url.searchParams.get("n") ?? "30", 10) || 30, 1),
+    500,
+  );
+  const wantsHtml = url.searchParams.get("format") === "html";
+
+  // Load all schedule entries
   const kv = env.GBFS_KV as unknown as KVStore;
   const systemIds = await getScheduleIndex(kv);
-
-  let enabled = 0;
-  let withSuccesses = 0;
-  let withFailures = 0;
-  let totalConsecutiveFails = 0;
-
+  const entries: ScheduleEntry[] = [];
   for (const id of systemIds) {
     const entry = await getScheduleEntry(kv, id);
-    if (!entry) continue;
-    if (entry.enabled) enabled++;
-    if (entry.last_success_at) withSuccesses++;
-    if (entry.consecutive_fails > 0) {
-      withFailures++;
-      totalConsecutiveFails += entry.consecutive_fails;
-    }
+    if (entry) entries.push(entry);
   }
 
-  return json({
-    total_systems: systemIds.length,
-    enabled,
-    with_successes: withSuccesses,
-    with_failures: withFailures,
-    total_consecutive_fails: totalConsecutiveFails,
-  });
+  // Load plan, dirty flag, tile list in parallel
+  const [planRaw, dirtyFlag, tileList] = await Promise.all([
+    env.GBFS_KV.get("plan:boxes"),
+    env.GBFS_KV.get("plan:dirty"),
+    env.GBFS_KV.list({ prefix: "tile:" }),
+  ]);
+
+  const plan: MetaBoxAssignment[] = planRaw ? JSON.parse(planRaw) : [];
+  const existingTileKeys = new Set(
+    tileList.keys
+      .map((k) => k.name)
+      .filter((name) => name !== "tile:box-index"),
+  );
+
+  // Tile status
+  const planBoxIds = plan.map((b) => b.boxId);
+  const missingTiles = planBoxIds.filter(
+    (id) => !existingTileKeys.has(`tile:${id}`),
+  );
+  const orphanTiles = [...existingTileKeys].filter(
+    (key) => !planBoxIds.includes(key.replace("tile:", "")),
+  );
+
+  // Summary counts
+  const enabled = entries.filter((e) => e.enabled).length;
+  const withSuccess = entries.filter((e) => e.last_success_at !== null);
+  const neverFetchedList = entries
+    .filter((e) => e.last_success_at === null)
+    .map((e) => e.system_id);
+  const failing = entries.filter((e) => e.consecutive_fails > 0);
+  const totalConsecutiveFails = failing.reduce(
+    (sum, e) => sum + e.consecutive_fails,
+    0,
+  );
+
+  // Recent crawls (newest first)
+  const recentCrawls = entries
+    .filter((e) => e.last_success_at !== null)
+    .sort((a, b) => b.last_success_at!.localeCompare(a.last_success_at!))
+    .slice(0, n)
+    .map((e) => ({
+      system_id: e.system_id,
+      last_success_at: e.last_success_at!,
+      age: timeAgo(e.last_success_at!),
+      host: e.host,
+      consecutive_fails: e.consecutive_fails,
+      last_content_hash: e.last_content_hash,
+    }));
+
+  // Oldest crawls (oldest first) — re-filter from entries to avoid sort mutation
+  const oldestCrawls = entries
+    .filter((e) => e.last_success_at !== null)
+    .sort((a, b) => a.last_success_at!.localeCompare(b.last_success_at!))
+    .slice(0, n)
+    .map((e) => ({
+      system_id: e.system_id,
+      last_success_at: e.last_success_at!,
+      age: timeAgo(e.last_success_at!),
+      host: e.host,
+      consecutive_fails: e.consecutive_fails,
+    }));
+
+  // Failing systems (most failures first)
+  const failingSystems = failing
+    .sort((a, b) => b.consecutive_fails - a.consecutive_fails)
+    .map((e) => ({
+      system_id: e.system_id,
+      consecutive_fails: e.consecutive_fails,
+      last_failure_at: e.last_failure_at,
+      last_success_at: e.last_success_at,
+      host: e.host,
+      enabled: e.enabled,
+    }));
+
+  const data: IngestStatusData = {
+    generated_at: new Date().toISOString(),
+    n,
+    summary: {
+      total_systems: entries.length,
+      enabled,
+      disabled: entries.length - enabled,
+      with_successful_crawl: withSuccess.length,
+      never_fetched: neverFetchedList.length,
+      currently_failing: failing.length,
+      total_consecutive_fails: totalConsecutiveFails,
+      plan_dirty: dirtyFlag === "1",
+    },
+    tiles: {
+      plan_boxes: plan.length,
+      existing_tiles: existingTileKeys.size,
+      missing_tiles: missingTiles,
+      orphan_tiles: orphanTiles,
+    },
+    recent_crawls: recentCrawls,
+    oldest_crawls: oldestCrawls,
+    failing_systems: failingSystems,
+    never_fetched: neverFetchedList,
+  };
+
+  if (wantsHtml) {
+    return html(ingestStatusPageHtml(data));
+  }
+  return json(data);
 }
 
 async function handlePlannerRun(env: Env, url: URL): Promise<Response> {
@@ -508,7 +617,7 @@ export default {
             "GET /availability/:system_id",
             "GET /nearest?lat=&lon=&k=",
             "GET /ingest/init",
-            "GET /ingest/status",
+            "GET /ingest/status?format=html&n=30",
             "GET /ingest/run?sync=true&limit=N",
             "GET /planner/run?sync=true",
           ],
@@ -526,7 +635,7 @@ export default {
       case "ingestInit":
         return handleIngestInit(env);
       case "ingestStatus":
-        return handleIngestStatus(env);
+        return handleIngestStatus(env, url);
       case "ingestRun":
         return handleIngestRun(env, url);
       case "plannerRun":

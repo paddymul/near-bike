@@ -155,6 +155,195 @@ export function nearbyPageHtml(
 </html>`;
 }
 
+// ── Ingest status page ──────────────────────────────────────────────
+
+export interface IngestStatusData {
+  generated_at: string;
+  n: number;
+  summary: {
+    total_systems: number;
+    enabled: number;
+    disabled: number;
+    with_successful_crawl: number;
+    never_fetched: number;
+    currently_failing: number;
+    total_consecutive_fails: number;
+    plan_dirty: boolean;
+  };
+  tiles: {
+    plan_boxes: number;
+    existing_tiles: number;
+    missing_tiles: string[];
+    orphan_tiles: string[];
+  };
+  recent_crawls: Array<{
+    system_id: string;
+    last_success_at: string;
+    age: string;
+    host: string | null;
+    consecutive_fails: number;
+    last_content_hash: string | null;
+  }>;
+  oldest_crawls: Array<{
+    system_id: string;
+    last_success_at: string;
+    age: string;
+    host: string | null;
+    consecutive_fails: number;
+  }>;
+  failing_systems: Array<{
+    system_id: string;
+    consecutive_fails: number;
+    last_failure_at: string | null;
+    last_success_at: string | null;
+    host: string | null;
+    enabled: boolean;
+  }>;
+  never_fetched: string[];
+}
+
+const STATUS_CSS = `
+.cards { display:flex; flex-wrap:wrap; gap:0.75rem; margin:1rem 0; }
+.card { background:#fff; border:1px solid #ddd; border-radius:6px;
+        padding:0.6rem 0.9rem; min-width:120px; }
+.card .label { font-size:0.8rem; color:#666; }
+.card .value { font-size:1.3rem; font-weight:700; }
+.warn { color:#cc6600; }
+.ok { color:#228b22; }
+.err { color:#cc0000; }
+h2 { margin-top:1.5rem; margin-bottom:0.5rem; }
+.meta { color:#888; font-size:0.85rem; margin-bottom:0.5rem; }
+.tags { display:flex; flex-wrap:wrap; gap:0.3rem; margin:0.5rem 0; }
+.tag { background:#fee; color:#c33; padding:0.15rem 0.5rem;
+       border-radius:3px; font-size:0.8rem; font-family:monospace; }
+.mono { font-family:monospace; font-size:0.85rem; }
+.dim { color:#999; }
+`;
+
+function card(label: string, value: string | number, cls = ""): string {
+  return `<div class="card"><div class="label">${label}</div><div class="value ${cls}">${value}</div></div>`;
+}
+
+function tableSection(
+  title: string,
+  headers: string[],
+  rows: string[][],
+): string {
+  if (rows.length === 0) {
+    return `<h2>${title}</h2><p class="dim">None</p>`;
+  }
+  const thead = headers.map((h) => `<th>${h}</th>`).join("");
+  const tbody = rows
+    .map(
+      (row) =>
+        `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`,
+    )
+    .join("\n");
+  return `<h2>${title}</h2>
+    <table><thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody></table>`;
+}
+
+export function ingestStatusPageHtml(data: IngestStatusData): string {
+  const { summary: s, tiles: t } = data;
+
+  const summaryCards = [
+    card("Total Systems", s.total_systems),
+    card("Enabled", s.enabled, "ok"),
+    card("Crawled", s.with_successful_crawl),
+    card("Never Fetched", s.never_fetched, s.never_fetched > 0 ? "warn" : ""),
+    card("Failing", s.currently_failing, s.currently_failing > 0 ? "err" : ""),
+    card("Plan Dirty", s.plan_dirty ? "Yes" : "No", s.plan_dirty ? "warn" : ""),
+    card("Tiles", `${t.existing_tiles}/${t.plan_boxes}`, t.missing_tiles.length > 0 ? "warn" : "ok"),
+  ].join("\n");
+
+  const missingSection =
+    t.missing_tiles.length > 0
+      ? `<h2>Missing Tiles (${t.missing_tiles.length})</h2>
+         <div class="tags">${t.missing_tiles.map((id) => `<span class="tag">${esc(id)}</span>`).join("")}</div>`
+      : "";
+
+  const recentRows = data.recent_crawls.map((r, i) => [
+    String(i + 1),
+    `<span class="mono">${esc(r.system_id)}</span>`,
+    r.age,
+    `<span class="mono dim">${esc(r.host ?? "\u2014")}</span>`,
+    r.consecutive_fails > 0 ? `<span class="err">${r.consecutive_fails}</span>` : "0",
+  ]);
+
+  const oldestRows = data.oldest_crawls.map((r, i) => [
+    String(i + 1),
+    `<span class="mono">${esc(r.system_id)}</span>`,
+    r.age,
+    `<span class="mono dim">${esc(r.host ?? "\u2014")}</span>`,
+    r.consecutive_fails > 0 ? `<span class="err">${r.consecutive_fails}</span>` : "0",
+  ]);
+
+  const failingRows = data.failing_systems.map((r, i) => [
+    String(i + 1),
+    `<span class="mono">${esc(r.system_id)}</span>`,
+    `<span class="err">${r.consecutive_fails}</span>`,
+    r.last_failure_at ?? "\u2014",
+    r.last_success_at ?? "never",
+    `<span class="mono dim">${esc(r.host ?? "\u2014")}</span>`,
+    r.enabled ? "yes" : `<span class="warn">no</span>`,
+  ]);
+
+  const neverSection =
+    data.never_fetched.length === 0
+      ? `<h2>Never Fetched</h2><p class="dim">All systems have been crawled at least once.</p>`
+      : data.never_fetched.length <= 50
+        ? `<h2>Never Fetched (${data.never_fetched.length})</h2>
+           <p class="mono dim">${data.never_fetched.map(esc).join(", ")}</p>`
+        : `<h2>Never Fetched (${data.never_fetched.length})</h2>
+           <p class="dim">${data.never_fetched.length} systems have never been crawled.</p>`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ingest Status</title>
+  <style>${CSS}${STATUS_CSS}</style>
+</head>
+<body>
+  <main>
+    <h1>Ingest Status</h1>
+    <p class="meta">Generated ${esc(data.generated_at)} | n=${data.n}</p>
+
+    <div class="cards">${summaryCards}</div>
+
+    ${missingSection}
+
+    ${tableSection(
+      `Recent Crawls (${data.recent_crawls.length})`,
+      ["#", "System", "Age", "Host", "Fails"],
+      recentRows,
+    )}
+
+    ${tableSection(
+      `Oldest Crawls (${data.oldest_crawls.length})`,
+      ["#", "System", "Age", "Host", "Fails"],
+      oldestRows,
+    )}
+
+    ${tableSection(
+      `Failing Systems (${data.failing_systems.length})`,
+      ["#", "System", "Fails", "Last Failure", "Last Success", "Host", "Enabled"],
+      failingRows,
+    )}
+
+    ${neverSection}
+
+    <p style="margin-top:1.5rem">
+      <a href="/ingest/status">JSON</a> |
+      <a href="/ingest/status?format=html">HTML</a> |
+      <a href="/">&larr; Home</a>
+    </p>
+  </main>
+</body>
+</html>`;
+}
+
 // ── Error page ──────────────────────────────────────────────────────
 
 export function errorPageHtml(message: string): string {
