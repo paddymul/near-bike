@@ -10,7 +10,7 @@ Everything runs on Cloudflare Workers — ingest, tile building, and serving. No
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) (v18+)
+- [Node.js](https://nodejs.org/) (v20+)
 - [pnpm](https://pnpm.io/)
 - A [Cloudflare account](https://dash.cloudflare.com/sign-up) (Workers paid plan for Queues + cron)
 - `wrangler` CLI (installed as a dev dependency: `pnpm exec wrangler`)
@@ -152,15 +152,23 @@ curl https://<your-worker>.workers.dev/ingest/init
 ### Local development
 
 ```bash
-# Run locally with Miniflare
-pnpm exec wrangler dev
+# Run locally with Miniflare (--test-scheduled exposes the /__scheduled endpoint)
+pnpm exec wrangler dev --test-scheduled
 
 # Seed data locally
 curl http://localhost:8787/systems/refresh
 curl http://localhost:8787/ingest/init
 ```
 
-Note: Queues and cron triggers don't fire automatically in `wrangler dev`. Use the manual routes (`/planner/run`, etc.) to test the pipeline locally.
+Test cron triggers locally via the `/__scheduled` endpoint:
+
+```bash
+curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"           # enqueue due systems
+curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"        # run planner
+curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"           # catalog refresh
+```
+
+Note: Queues don't process locally in `wrangler dev` — cron triggers will enqueue messages but they won't be consumed. Use the manual HTTP routes (`/planner/run`, etc.) to test pipeline logic directly.
 
 ---
 
@@ -170,7 +178,7 @@ Run the ingest pipeline and tile building locally (or on a VPS/CI), then upload 
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) (v18+)
+- [Node.js](https://nodejs.org/) (v20+)
 - [pnpm](https://pnpm.io/)
 - A [Cloudflare account](https://dash.cloudflare.com/sign-up) with Workers and KV enabled
 - `wrangler` CLI (installed as a dev dependency: `pnpm exec wrangler`)

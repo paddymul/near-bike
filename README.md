@@ -335,10 +335,23 @@ The metadata-based box assignment (`assignBoxesFromMeta`) runs the same split/me
 ### Local dev
 
 ```bash
-pnpm exec wrangler dev --port 8787
+pnpm exec wrangler dev --port 8787 --test-scheduled
 ```
 
-Note: Queues and cron triggers don't fire automatically in `wrangler dev`. Use the manual routes (`/planner/run`, `/ingest/init`) to test the pipeline locally.
+The `--test-scheduled` flag exposes a `/__scheduled` endpoint for testing cron triggers locally:
+
+```bash
+# Trigger the every-minute cron (enqueue due systems)
+curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"
+
+# Trigger the planner cron (every 10 min)
+curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"
+
+# Trigger the daily catalog refresh
+curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"
+```
+
+Note: Queues don't process locally in `wrangler dev` — cron triggers will enqueue messages but they won't be consumed. Use the manual HTTP routes (`/planner/run`, `/ingest/init`) to test pipeline logic directly.
 
 ### Routes
 
