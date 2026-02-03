@@ -184,89 +184,7 @@ pnpm query-nearest -- 48.8566 2.3522                     # find nearest bikes to
 
 The ingest pipeline automates fetching, scheduling, and compacting GBFS data across all 1,200+ systems. It replaces manual per-system fetching with a continuous batch process that tracks changes and stores time-series snapshots.
 
-### 1. Initialize the ingest database
-
-Reads `data/systems.json` and creates a SQLite metadata database at `data/ingest.db`. Populates a `system_config` table with all systems, skipping any that require authentication.
-
-```bash
-pnpm fetch-systems       # prerequisite: need the systems catalog
-pnpm ingest-init
-```
-
-### 2. Run the ingest loop
-
-Continuously fetches GBFS feeds for all enabled systems on a schedule. Each system is polled at a configurable interval (default 5 minutes). Only feeds whose content has changed (SHA-256 hash comparison) are written to disk.
-
-```bash
-# Continuous mode — runs until interrupted (Ctrl+C)
-pnpm ingest
-
-# Single pass — fetch everything due, then exit
-pnpm ingest -- --once
-
-# Filter to systems matching a substring
-pnpm ingest -- paris
-
-# Override the loop interval (seconds between scheduling checks)
-pnpm ingest -- --interval 60
-```
-
-**Scheduling**: Each system has three interval tiers — base (300s), rush (120s), and quiet (900s). Failing systems use exponential backoff based on consecutive failure count.
-
-**Change detection**: Every fetched feed is hashed with SHA-256. Snapshots are only written when content differs from the previous fetch, avoiding redundant storage.
-
-**Snapshots**: Changed feeds are written to time-bucketed directories:
-
-```
-data/snapshots/YYYY-MM-DD/HH-MM/{system_id}.{feed_type}.json
-```
-
-Feed types are `station_info`, `status`, and `vehicles`. Timestamps are rounded to 5-minute buckets.
-
-**Concurrency**: Fetches run with 20 parallel requests and a per-host delay of 1 second to avoid overwhelming any single GBFS provider.
-
-### 3. Check ingest health
-
-Shows a dashboard of pipeline stats — total systems, enabled count, recent errors, failing systems with consecutive failure counts, and top active systems by fetch count.
-
-```bash
-pnpm ingest-status
-```
-
-### 4. Compact snapshots to Parquet
-
-Converts raw JSON snapshots into compressed Parquet files for long-term storage. Extracts availability rows (station ID, bikes/docks available, timestamp) and station rows (name, capacity, lat/lon) into columnar format.
-
-```bash
-# Compact yesterday's snapshots (default)
-pnpm compact
-
-# Compact a specific date
-pnpm compact -- --date 2025-01-15
-
-# Compact all available dates
-pnpm compact -- --all
-
-# Keep raw JSON after compaction (default is to delete)
-pnpm compact -- --keep
-```
-
-Output:
-- `data/parquet/availability/{date}.parquet` — one file per day
-- `data/parquet/stations.parquet` — updated with latest station info
-
-### 5. Rebuild the spatial index
-
-Rebuilds geo-index tiles only when station data has changed. Computes a hash of all station files and compares it to the previous build. Skips the rebuild if nothing changed.
-
-```bash
-pnpm rebuild-index
-
-# Force rebuild even if data hasn't changed
-pnpm rebuild-index -- --force
-```
-
-### Ingest data flow
+**Data flow:**
 
 ```
 pnpm ingest (batch fetcher)
@@ -281,98 +199,26 @@ pnpm rebuild-index
   └─ data/tiles/box-index.bin + box-NNN.bin               spatial index
 ```
 
-### Bash batch scripts
+Each system is polled on a schedule with three interval tiers — base (300s), rush (120s), quiet (900s). Feeds are hashed with SHA-256 and only written when content changes. Failing systems use exponential backoff.
 
-Two shell scripts are provided for one-off bulk fetching outside the ingest pipeline:
+See [operations.md](operations.md) for how to run the ingest pipeline locally and monitor it.
+
+### Batch scripts
 
 - **`fetch-all-stations.bash`** — fetches station data for all ~1,700 systems in parallel (10 concurrent jobs via `xargs`)
 - **`fetch-all-availability.bash`** — sequentially refreshes availability for all fetched systems
 
 ### Analysis scripts
 
-Python scripts in `scripts/` for analyzing the fetched data:
-
-- **`scripts/analyze-station-density.py`** — reports station/vehicle counts per system, bounding boxes, and geohash cell distribution at multiple precisions
-- **`scripts/identify-hotspots.py`** — maps the top 40 densest geohash-4 cells to their contributing systems with city breakdown
+- **`scripts/analyze-station-density.py`** — reports station/vehicle counts per system, bounding boxes, and geohash cell distribution
+- **`scripts/identify-hotspots.py`** — maps the top 40 densest geohash-4 cells to their contributing systems
 
 ## Cloudflare Worker
 
-The entire system — ingest, tile building, and serving — runs on Cloudflare Workers. No external VPS needed. See [deploy.md](deploy.md) for full deployment instructions.
+The entire system — ingest, tile building, and serving — runs on Cloudflare Workers. No external VPS needed.
 
-### Architecture
-
-The Worker handles three concerns via separate handlers:
-
-- **`fetch`** — HTTP routes for queries and management
-- **`scheduled`** — cron triggers for ingest scheduling, tile planning, and catalog refresh
-- **`queue`** — consumers for per-system GBFS fetches and per-box tile building
-
-### Automated ingest pipeline
-
-```
-Cron (every 1 min)
-  ↓ reads scheduling state from KV, filters to due systems
-  ↓ enqueues one message per system → INGEST_QUEUE
-
-INGEST_QUEUE consumer
-  ↓ fetches GBFS feeds for one system (2-4 HTTP requests)
-  ↓ writes station data + system metadata to KV
-  ↓ if station geometry changed → sets plan:dirty flag
-
-Planner cron (every 10 min, if dirty)
-  ↓ loads system metadata from KV (~800 entries, ~800KB)
-  ↓ runs metadata-based box assignment (no raw points needed)
-  ↓ enqueues tile builds for changed boxes → TILE_QUEUE
-
-TILE_QUEUE consumer (per box)
-  ↓ loads station data for systems in this box from KV
-  ↓ builds KDBush tile (~6500 points, ~10ms CPU)
-  ↓ writes tile to KV
-```
-
-The metadata-based box assignment (`assignBoxesFromMeta`) runs the same split/merge algorithm as the CLI `assignPointsToBoxes`, but operates on per-system summaries (bbox, centroid, point count) instead of individual points. This makes it feasible to run on a single Worker invocation. Individual tiles are then built independently per box — each handles ~6500 points in <50ms, well within Worker limits.
-
-### Key concepts
-
-- **Plan Dirty** — When a system's station geometry changes (detected via content hash of the `station_information` feed), the ingest handler sets a `plan:dirty` flag in KV. This tells the planner cron (every 10 min) that box assignments need recalculating and affected tiles need rebuilding. In local dev, clear it manually with `/planner/run?sync=true`.
-- **Tiles N/M** — N tiles currently exist in KV out of M boxes in the current plan. Missing tiles need to be built by running the planner (which builds tiles for changed boxes).
-- **Sync mode (`?sync=true`)** — Queues don't process in `wrangler dev`, so sync mode runs the pipeline inline: `/ingest/run?sync=true` fetches systems directly, `/planner/run?sync=true` runs the planner and builds tiles in the same request. Not needed in production where queues handle this.
-- **Schedule intervals** — Each system has `base_interval_s` (300s), `rush_interval_s` (120s), and `quiet_interval_s` (900s). The planner picks the interval based on time of day. After consecutive failures, exponential backoff kicks in (doubles each failure, max 1 hour).
-
-### Local dev
-
-```bash
-pnpm exec wrangler dev --port 8787 --test-scheduled
-```
-
-Queues don't process locally, so use the `?sync=true` routes to run the pipeline inline:
-
-```bash
-# Seed the catalog and scheduling state (safe to re-run — neither deletes data)
-#   /systems/refresh  — overwrites only the systems:catalog key
-#   /ingest/init      — creates schedule entries for NEW systems only, skips existing ones
-curl http://localhost:8787/systems/refresh
-curl http://localhost:8787/ingest/init
-
-# Fetch 50 systems inline (no queue needed)
-curl "http://localhost:8787/ingest/run?sync=true&limit=50"
-
-# Run planner + build tiles inline
-curl "http://localhost:8787/planner/run?sync=true"
-
-# Now queries work
-curl "http://localhost:8787/nearest?lat=40.710052&lon=-74.018830&k=5"
-```
-
-The `--test-scheduled` flag also exposes a `/__scheduled` endpoint for testing cron triggers:
-
-```bash
-curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"           # enqueue due systems
-curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"        # run planner
-curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"           # catalog refresh
-```
-
-Note: Cron triggers enqueue to queues which don't process locally — the `?sync=true` routes above are the practical way to test the pipeline end-to-end.
+- [operations.md](operations.md) — running locally, monitoring, troubleshooting
+- [deploy.md](deploy.md) — deployment instructions, KV layout, architecture
 
 ### Routes
 
@@ -392,47 +238,6 @@ Note: Cron triggers enqueue to queues which don't process locally — the `?sync
 | `GET /planner/run?sync=true` | Run planner + build tiles inline (local dev) |
 | `GET /api` | List available API routes |
 
-### Example
-
-```bash
-# Seed the catalog and initialize scheduling
-curl http://localhost:8787/systems/refresh
-curl http://localhost:8787/ingest/init
-
-# Fetch systems and build tiles (local dev)
-curl "http://localhost:8787/ingest/run?sync=true&limit=100"
-curl "http://localhost:8787/planner/run?sync=true"
-
-# Query nearest bikes (JSON)
-curl "http://localhost:8787/nearest?lat=53.3498&lon=-6.2603&k=5"
-
-# Or open the HTML UI in a browser
-open "http://localhost:8787/nearby?lat=53.3498&lon=-6.2603"
-
-# Fetch a single system directly (caches in KV)
-curl http://localhost:8787/station/dublin
-curl http://localhost:8787/availability/dublin
-```
-
-### Deploy
-
-See [deploy.md](deploy.md) for full instructions. Quick start:
-
-```bash
-# Create KV namespace + Queues
-pnpm exec wrangler kv namespace create GBFS_KV
-pnpm exec wrangler queues create closest-bike-ingest
-pnpm exec wrangler queues create closest-bike-tiles
-pnpm exec wrangler queues create closest-bike-dlq
-
-# Update wrangler.toml with the real namespace IDs, then:
-pnpm exec wrangler deploy
-
-# Initialize
-curl https://<your-worker>.workers.dev/systems/refresh
-curl https://<your-worker>.workers.dev/ingest/init
-```
-
 ## Tests
 
 ```bash
@@ -440,7 +245,7 @@ pnpm test            # single run
 pnpm test:watch      # watch mode
 ```
 
-Tests use small fixture files in `src/test/fixtures/` with mock `fetch` — no network calls. Worker tests use a mock KV implementation.
+Tests use fixture files in `src/test/fixtures/` with mock `fetch` — no network calls.
 
 ## Project structure
 

@@ -1,9 +1,10 @@
 /**
  * Geo-query: two-tier KDBush nearest-neighbor search.
  *
- * Tier 1: A small box-index KDBush (~120 box centers) routes the query
- *         to the right box via `around(boxIndex, lon, lat, 3)` + bbox
- *         containment + closest-center tiebreaking.
+ * Tier 1: Routes the query to the right box by scanning all box
+ *         metadata for bbox containment, picking the containing box
+ *         with the closest center.  Falls back to the nearest box
+ *         center if the point is outside all bboxes.
  *
  * Tier 2: The selected box's KDBush (~5000 points) runs the actual kNN
  *         via `around(tileIndex, lon, lat, k)`.
@@ -39,16 +40,15 @@ function pointInBbox(lat: number, lon: number, bbox: BBox): boolean {
   );
 }
 
-/** How many nearest box centers to check for containment. */
-const BOX_CANDIDATES = 5;
-
 /**
  * Resolve which box key to load for a query at (lat, lon).
  *
- * Uses the box-index KDBush to find the nearest box centers, then checks
- * bbox containment on those candidates. Picks the containing box with the
- * closest center. Falls back to the overall nearest center if the query
- * point is outside all candidate bboxes.
+ * Scans all box metadata for bbox containment and picks the containing
+ * box whose center is closest to the query point.  With ~150 boxes this
+ * is a trivial linear scan (~150 bbox checks + a few haversine calls).
+ *
+ * Falls back to the overall nearest center (via the KDBush index) if
+ * the query point is outside every box's bbox.
  */
 function resolveBoxKey(
   lat: number,
@@ -57,18 +57,15 @@ function resolveBoxKey(
 ): string | null {
   if (boxIndex.metadata.length === 0) return null;
 
-  // Get the N nearest box centers from the KDBush
-  const nearest = around(boxIndex.index, lon, lat, BOX_CANDIDATES);
-
+  // Linear scan: check every box's bbox for containment
   let bestKey: string | null = null;
   let bestDist = Infinity;
 
-  for (const i of nearest) {
+  for (let i = 0; i < boxIndex.metadata.length; i++) {
     const meta = boxIndex.metadata[i]!;
-    const centerLon = boxIndex.index.coords[2 * i]!;
-    const centerLat = boxIndex.index.coords[2 * i + 1]!;
-
     if (pointInBbox(lat, lon, meta.bbox)) {
+      const centerLon = boxIndex.index.coords[2 * i]!;
+      const centerLat = boxIndex.index.coords[2 * i + 1]!;
       const dist = haversineKm(lat, lon, centerLat, centerLon);
       if (dist < bestDist) {
         bestDist = dist;
@@ -77,9 +74,12 @@ function resolveBoxKey(
     }
   }
 
-  // Fallback: query is outside all candidate bboxes — use nearest center
-  if (!bestKey && nearest.length > 0) {
-    bestKey = boxIndex.metadata[nearest[0]!]!.box;
+  // Fallback: query is outside all bboxes — use nearest center
+  if (!bestKey) {
+    const nearest = around(boxIndex.index, lon, lat, 1);
+    if (nearest.length > 0) {
+      bestKey = boxIndex.metadata[nearest[0]!]!.box;
+    }
   }
 
   return bestKey;

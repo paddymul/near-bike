@@ -16,9 +16,9 @@
  *   GET /station/:system_id            — fetch full station data for a system
  *   GET /availability/:system_id       — refresh availability for a system
  *   GET /ingest/init                   — seed schedule entries from catalog
- *   GET /ingest/status?format=html&n=  — ingest dashboard (JSON or HTML)
+ *   GET /ingest/status?n=               — ingest dashboard (HTML for browsers, JSON for API)
  *   GET /ingest/run?sync=true&limit=N  — fetch due systems inline (local dev)
- *   GET /systems/status?format=html    — systems directory (JSON or HTML)
+ *   GET /systems/status                — systems directory (HTML for browsers, JSON for API)
  *   GET /planner/run?sync=true         — run planner + build tiles inline (local dev)
  *
  * Crons:
@@ -103,6 +103,15 @@ function html(body: string, status = 200): Response {
       "Cache-Control": "no-cache",
     },
   });
+}
+
+/** Does this request want HTML? Explicit ?format= wins, else check Accept header. */
+function wantsHtmlResponse(url: URL, request: Request): boolean {
+  const explicit = url.searchParams.get("format");
+  if (explicit) return explicit === "html";
+  // Browsers send Accept: text/html,... — treat as HTML request
+  const accept = request.headers.get("Accept") ?? "";
+  return accept.includes("text/html");
 }
 
 /** Human-readable time ago string from an ISO timestamp. */
@@ -337,12 +346,12 @@ async function handleIngestInit(env: Env): Promise<Response> {
   });
 }
 
-async function handleIngestStatus(env: Env, url: URL): Promise<Response> {
+async function handleIngestStatus(env: Env, url: URL, request: Request): Promise<Response> {
   const n = Math.min(
     Math.max(parseInt(url.searchParams.get("n") ?? "30", 10) || 30, 1),
     500,
   );
-  const wantsHtml = url.searchParams.get("format") === "html";
+  const wantsHtml = wantsHtmlResponse(url, request);
 
   // Load all schedule entries
   const kv = env.GBFS_KV as unknown as KVStore;
@@ -460,8 +469,8 @@ async function handleIngestStatus(env: Env, url: URL): Promise<Response> {
 
 // ── Systems directory ─────────────────────────────────────────────────
 
-async function handleSystemsStatus(env: Env, url: URL): Promise<Response> {
-  const wantsHtml = url.searchParams.get("format") === "html";
+async function handleSystemsStatus(env: Env, url: URL, request: Request): Promise<Response> {
+  const wantsHtml = wantsHtmlResponse(url, request);
 
   const catalog = await loadCatalog(env.GBFS_KV);
   if (!catalog) {
@@ -596,15 +605,26 @@ async function handleIngestRun(env: Env, url: URL): Promise<Response> {
   const now = new Date();
   const due = await listDueSystems(kv, now);
 
-  // Prioritise never-fetched systems so new crawls happen before re-fetches
-  due.sort((a, b) => {
-    const aNew = a.last_success_at === null ? 0 : 1;
-    const bNew = b.last_success_at === null ? 0 : 1;
-    if (aNew !== bNew) return aNew - bNew;
-    return a.priority - b.priority;
-  });
+  // Split into never-fetched and existing, then allocate slots to each.
+  // At most half the batch goes to never-fetched systems so existing
+  // systems still get re-crawled (avoids starvation when many are new).
+  // Unused slots from one group spill into the other.
+  const neverFetched = due
+    .filter((e) => e.last_success_at === null)
+    .sort((a, b) => a.priority - b.priority);
+  const existing = due
+    .filter((e) => e.last_success_at !== null)
+    .sort((a, b) => a.priority - b.priority);
 
-  const batch = due.slice(0, limit);
+  const maxNew = Math.ceil(limit / 2);
+  const newSlice = neverFetched.slice(0, maxNew);
+  const existSlice = existing.slice(0, limit - newSlice.length);
+  // If existing didn't fill its slots, give remaining to never-fetched
+  const batch = [
+    ...newSlice,
+    ...existSlice,
+    ...neverFetched.slice(newSlice.length, limit - newSlice.length - existSlice.length),
+  ].slice(0, limit);
   const neverFetchedInBatch = batch.filter(
     (e) => e.last_success_at === null,
   ).length;
@@ -729,12 +749,12 @@ export default {
             "GET /api",
             "GET /systems",
             "GET /systems/refresh",
-            "GET /systems/status?format=html",
+            "GET /systems/status",
             "GET /station/:system_id",
             "GET /availability/:system_id",
             "GET /nearest?lat=&lon=&k=",
             "GET /ingest/init",
-            "GET /ingest/status?format=html&n=30",
+            "GET /ingest/status?n=30",
             "GET /ingest/run?sync=true&limit=N",
             "GET /planner/run?sync=true",
           ],
@@ -744,7 +764,7 @@ export default {
       case "refreshSystems":
         return handleRefreshSystems(env.GBFS_KV);
       case "systemsStatus":
-        return handleSystemsStatus(env, url);
+        return handleSystemsStatus(env, url, request);
       case "getStation":
         return handleGetStation(env.GBFS_KV, route.param!);
       case "getAvailability":
@@ -754,7 +774,7 @@ export default {
       case "ingestInit":
         return handleIngestInit(env);
       case "ingestStatus":
-        return handleIngestStatus(env, url);
+        return handleIngestStatus(env, url, request);
       case "ingestRun":
         return handleIngestRun(env, url);
       case "plannerRun":
