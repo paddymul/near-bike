@@ -16,6 +16,8 @@ function makeMeta(
   return {
     system_id: systemId,
     point_count: pointCount,
+    station_count: pointCount,
+    bike_count: 0,
     bbox: {
       minLat: lat - spread,
       maxLat: lat + spread,
@@ -80,6 +82,8 @@ describe("computeSystemMeta", () => {
     expect(meta).toBeDefined();
     expect(meta!.system_id).toBe("paris");
     expect(meta!.point_count).toBe(3);
+    expect(meta!.station_count).toBe(3);
+    expect(meta!.bike_count).toBe(0);
     expect(meta!.bbox.minLat).toBe(48.83);
     expect(meta!.bbox.maxLat).toBe(48.87);
     expect(meta!.bbox.minLon).toBe(2.33);
@@ -111,6 +115,43 @@ describe("computeSystemMeta", () => {
     const meta = computeSystemMeta(data);
     expect(meta).toBeDefined();
     expect(meta!.point_count).toBe(2);
+    expect(meta!.station_count).toBe(0);
+    expect(meta!.bike_count).toBe(2);
+  });
+
+  it("counts stations and bikes separately for mixed system", () => {
+    const data: SystemStationData = {
+      system: makeSystem("mixed"),
+      fetched_at: "2026-02-02T00:00:00Z",
+      discovery: null,
+      station_information: {
+        last_updated: 0,
+        ttl: 0,
+        data: {
+          stations: [
+            { station_id: "s1", name: "A", lat: 48.85, lon: 2.35 },
+            { station_id: "s2", name: "B", lat: 48.86, lon: 2.36 },
+          ],
+        },
+      },
+      station_status: null,
+      free_bike_status: {
+        last_updated: 0,
+        ttl: 0,
+        data: {
+          bikes: [
+            { bike_id: "b1", lat: 48.87, lon: 2.37, is_reserved: false, is_disabled: false },
+          ],
+        },
+      },
+      errors: [],
+    };
+
+    const meta = computeSystemMeta(data);
+    expect(meta).toBeDefined();
+    expect(meta!.point_count).toBe(3);
+    expect(meta!.station_count).toBe(2);
+    expect(meta!.bike_count).toBe(1);
   });
 });
 

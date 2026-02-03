@@ -27,6 +27,8 @@ import { haversineKm, computeCentroid, computeBoxBbox } from "./box-assign.js";
 export interface SystemMeta {
   system_id: string;
   point_count: number;
+  station_count: number;
+  bike_count: number;
   bbox: BBox;
   centroid: { lat: number; lon: number };
 }
@@ -46,11 +48,21 @@ export interface MetaBoxAssignment {
  * Compute lightweight metadata from a system's station data.
  *
  * Extracts points once, then computes bbox and centroid.
- * The result is ~100 bytes vs the full station JSON which can be 10-500KB.
+ * Also counts stations vs free-floating bikes separately for the
+ * systems dashboard (without needing to reload full station data).
+ * The result is ~150 bytes vs the full station JSON which can be 10-500KB.
  */
 export function computeSystemMeta(data: SystemStationData): SystemMeta | null {
   const points = extractPoints(data);
   if (points.length === 0) return null;
+
+  // Count stations vs bikes from the raw data (extractPoints merges them)
+  const stationCount = (data.station_information?.data?.stations ?? []).filter(
+    (s) => isFinite(Number(s.lat)) && isFinite(Number(s.lon)),
+  ).length;
+  const bikeCount = (data.free_bike_status?.data?.bikes ?? []).filter(
+    (b) => isFinite(Number(b.lat)) && isFinite(Number(b.lon)),
+  ).length;
 
   let minLat = Infinity;
   let maxLat = -Infinity;
@@ -71,6 +83,8 @@ export function computeSystemMeta(data: SystemStationData): SystemMeta | null {
   return {
     system_id: data.system.system_id,
     point_count: points.length,
+    station_count: stationCount,
+    bike_count: bikeCount,
     bbox: { minLat, maxLat, minLon, maxLon },
     centroid: {
       lat: sumLat / points.length,
@@ -144,12 +158,14 @@ function splitLargeMeta(
     a = {
       system_id: meta.system_id,
       point_count: halfCount,
+      station_count: 0, bike_count: 0, // splits are ephemeral, counts live on the original meta
       bbox: { ...meta.bbox, maxLat: midLat },
       centroid: { lat: (meta.bbox.minLat + midLat) / 2, lon: meta.centroid.lon },
     };
     b = {
       system_id: meta.system_id,
       point_count: meta.point_count - halfCount,
+      station_count: 0, bike_count: 0,
       bbox: { ...meta.bbox, minLat: midLat },
       centroid: { lat: (midLat + meta.bbox.maxLat) / 2, lon: meta.centroid.lon },
     };
@@ -158,12 +174,14 @@ function splitLargeMeta(
     a = {
       system_id: meta.system_id,
       point_count: halfCount,
+      station_count: 0, bike_count: 0,
       bbox: { ...meta.bbox, maxLon: midLon },
       centroid: { lat: meta.centroid.lat, lon: (meta.bbox.minLon + midLon) / 2 },
     };
     b = {
       system_id: meta.system_id,
       point_count: meta.point_count - halfCount,
+      station_count: 0, bike_count: 0,
       bbox: { ...meta.bbox, minLon: midLon },
       centroid: { lat: meta.centroid.lat, lon: (midLon + meta.bbox.maxLon) / 2 },
     };

@@ -18,6 +18,7 @@
  *   GET /ingest/init                   — seed schedule entries from catalog
  *   GET /ingest/status?format=html&n=  — ingest dashboard (JSON or HTML)
  *   GET /ingest/run?sync=true&limit=N  — fetch due systems inline (local dev)
+ *   GET /systems/status?format=html    — systems directory (JSON or HTML)
  *   GET /planner/run?sync=true         — run planner + build tiles inline (local dev)
  *
  * Crons:
@@ -39,7 +40,9 @@ import {
   nearbyPageHtml,
   errorPageHtml,
   ingestStatusPageHtml,
+  systemsPageHtml,
   type IngestStatusData,
+  type SystemsPageData,
 } from "./pages.js";
 import {
   listDueSystems,
@@ -52,7 +55,7 @@ import {
 import { handleIngestMessage, type IngestMessage } from "./ingest.js";
 import { runPlannerIfDirty, runPlanner, type TileBuildMessage } from "./planner.js";
 import { handleTileBuildMessage, buildSingleTile, rebuildBoxIndex } from "./tile-builder.js";
-import type { MetaBoxAssignment } from "../src/lib/box-assign-meta.js";
+import type { MetaBoxAssignment, SystemMeta } from "../src/lib/box-assign-meta.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -64,6 +67,7 @@ import type {
 const KV_SYSTEMS_CATALOG = "systems:catalog";
 const KV_BOX_INDEX = "tile:box-index";
 const kvStationKey = (id: string) => `station:${id}`;
+const kvMetaKey = (id: string) => `meta:${id}`;
 const kvTileKey = (key: string) => `tile:${key}`;
 
 // ── Env bindings ────────────────────────────────────────────────────
@@ -454,6 +458,100 @@ async function handleIngestStatus(env: Env, url: URL): Promise<Response> {
   return json(data);
 }
 
+// ── Systems directory ─────────────────────────────────────────────────
+
+async function handleSystemsStatus(env: Env, url: URL): Promise<Response> {
+  const wantsHtml = url.searchParams.get("format") === "html";
+
+  const catalog = await loadCatalog(env.GBFS_KV);
+  if (!catalog) {
+    return jsonError(
+      "Systems catalog not yet fetched. Hit /systems/refresh first.",
+      404,
+    );
+  }
+
+  // Build a lookup map: system_id → GbfsSystem
+  const catalogMap = new Map<string, (typeof catalog.systems)[0]>();
+  for (const sys of catalog.systems) {
+    catalogMap.set(sys.system_id, sys);
+  }
+
+  // Load schedule entries
+  const kv = env.GBFS_KV as unknown as KVStore;
+  const systemIds = await getScheduleIndex(kv);
+  const scheduleMap = new Map<string, ScheduleEntry>();
+  for (const id of systemIds) {
+    const entry = await getScheduleEntry(kv, id);
+    if (entry) scheduleMap.set(id, entry);
+  }
+
+  // Load meta entries for counts + centroid
+  const metaMap = new Map<string, SystemMeta>();
+  for (const id of systemIds) {
+    const raw = await env.GBFS_KV.get(kvMetaKey(id));
+    if (raw) {
+      metaMap.set(id, JSON.parse(raw) as SystemMeta);
+    }
+  }
+
+  // Use the union of catalog + schedule IDs to cover everything
+  const allIds = new Set([...catalogMap.keys(), ...systemIds]);
+
+  let crawled = 0;
+  let neverFetched = 0;
+  let failing = 0;
+
+  const systems: SystemsPageData["systems"] = [];
+
+  for (const id of allIds) {
+    const cat = catalogMap.get(id);
+    const sched = scheduleMap.get(id);
+    const meta = metaMap.get(id);
+
+    const lastSuccess = sched?.last_success_at ?? null;
+    const lastFailure = sched?.last_failure_at ?? null;
+
+    if (lastSuccess) crawled++;
+    else neverFetched++;
+    if (sched && sched.consecutive_fails > 0) failing++;
+
+    systems.push({
+      system_id: id,
+      name: cat?.name ?? id,
+      location: cat?.location ?? "",
+      country_code: cat?.country_code ?? "",
+      lat: meta?.centroid.lat ?? null,
+      lon: meta?.centroid.lon ?? null,
+      last_success_at: lastSuccess,
+      last_success_age: lastSuccess ? timeAgo(lastSuccess) : null,
+      last_failure_at: lastFailure,
+      last_failure_age: lastFailure ? timeAgo(lastFailure) : null,
+      station_count: meta?.station_count ?? null,
+      bike_count: meta?.bike_count ?? null,
+      consecutive_fails: sched?.consecutive_fails ?? 0,
+      enabled: sched?.enabled ?? true,
+    });
+  }
+
+  // Sort alphabetically by name
+  systems.sort((a, b) => a.name.localeCompare(b.name));
+
+  const data: SystemsPageData = {
+    generated_at: new Date().toISOString(),
+    total: systems.length,
+    crawled,
+    never_fetched: neverFetched,
+    failing,
+    systems,
+  };
+
+  if (wantsHtml) {
+    return html(systemsPageHtml(data));
+  }
+  return json(data);
+}
+
 async function handlePlannerRun(env: Env, url: URL): Promise<Response> {
   const sync = url.searchParams.get("sync") === "true";
 
@@ -575,6 +673,7 @@ function matchRoute(
   if (pathname === "/api") return { handler: "apiIndex" };
   if (pathname === "/systems") return { handler: "getSystems" };
   if (pathname === "/systems/refresh") return { handler: "refreshSystems" };
+  if (pathname === "/systems/status") return { handler: "systemsStatus" };
   if (pathname === "/nearest") return { handler: "getNearest" };
   if (pathname === "/ingest/init") return { handler: "ingestInit" };
   if (pathname === "/ingest/status") return { handler: "ingestStatus" };
@@ -630,6 +729,7 @@ export default {
             "GET /api",
             "GET /systems",
             "GET /systems/refresh",
+            "GET /systems/status?format=html",
             "GET /station/:system_id",
             "GET /availability/:system_id",
             "GET /nearest?lat=&lon=&k=",
@@ -643,6 +743,8 @@ export default {
         return handleGetSystems(env.GBFS_KV);
       case "refreshSystems":
         return handleRefreshSystems(env.GBFS_KV);
+      case "systemsStatus":
+        return handleSystemsStatus(env, url);
       case "getStation":
         return handleGetStation(env.GBFS_KV, route.param!);
       case "getAvailability":

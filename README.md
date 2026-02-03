@@ -348,7 +348,9 @@ pnpm exec wrangler dev --port 8787 --test-scheduled
 Queues don't process locally, so use the `?sync=true` routes to run the pipeline inline:
 
 ```bash
-# Seed the catalog and scheduling state
+# Seed the catalog and scheduling state (safe to re-run — neither deletes data)
+#   /systems/refresh  — overwrites only the systems:catalog key
+#   /ingest/init      — creates schedule entries for NEW systems only, skips existing ones
 curl http://localhost:8787/systems/refresh
 curl http://localhost:8787/ingest/init
 
@@ -381,6 +383,7 @@ Note: Cron triggers enqueue to queues which don't process locally — the `?sync
 | `GET /nearest?lat=&lon=&k=` | JSON API: nearest bikes (default k=5) |
 | `GET /systems` | Return cached systems catalog from KV |
 | `GET /systems/refresh` | Re-fetch systems.csv from GitHub, store in KV |
+| `GET /systems/status?format=html` | Systems directory — every system with stats |
 | `GET /station/:system_id` | Fetch full station data (cached 24h in KV) |
 | `GET /availability/:system_id` | Refresh just availability using cached discovery |
 | `GET /ingest/init` | Seed scheduling state for all systems in KV |

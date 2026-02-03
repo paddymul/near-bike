@@ -366,6 +366,124 @@ export function ingestStatusPageHtml(data: IngestStatusData): string {
 </html>`;
 }
 
+// ── Systems page ─────────────────────────────────────────────────────
+
+export interface SystemsPageData {
+  generated_at: string;
+  total: number;
+  crawled: number;
+  never_fetched: number;
+  failing: number;
+  systems: Array<{
+    system_id: string;
+    name: string;
+    location: string;
+    country_code: string;
+    lat: number | null;
+    lon: number | null;
+    last_success_at: string | null;
+    last_success_age: string | null;
+    last_failure_at: string | null;
+    last_failure_age: string | null;
+    station_count: number | null;
+    bike_count: number | null;
+    consecutive_fails: number;
+    enabled: boolean;
+  }>;
+}
+
+const SYSTEMS_CSS = `
+.search{margin:0.5rem 0 1rem;padding:0.4rem 0.6rem;width:100%;max-width:400px;font-size:0.95rem;border:1px solid #ccc;border-radius:4px}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+.coords{font-size:0.8rem;color:#666}
+`;
+
+export function systemsPageHtml(data: SystemsPageData): string {
+  const s = data;
+
+  const summaryCards = [
+    card("Total", s.total),
+    card("Crawled", s.crawled, s.crawled > 0 ? "ok" : ""),
+    card("Never Fetched", s.never_fetched, s.never_fetched > 0 ? "warn" : ""),
+    card("Failing", s.failing, s.failing > 0 ? "err" : ""),
+  ].join("\n");
+
+  const rows = s.systems
+    .map((sys, i) => {
+      const coords =
+        sys.lat !== null && sys.lon !== null
+          ? `<span class="coords">${sys.lat.toFixed(3)}, ${sys.lon.toFixed(3)}</span>`
+          : "\u2014";
+      const lastCrawl = sys.last_success_age ?? "never";
+      const lastError = sys.last_failure_age ?? "\u2014";
+      const stations =
+        sys.station_count !== null ? String(sys.station_count) : "\u2014";
+      const bikes =
+        sys.bike_count !== null ? String(sys.bike_count) : "\u2014";
+      const failCls = sys.consecutive_fails > 0 ? ' class="err"' : "";
+
+      return `<tr>
+      <td class="num">${i + 1}</td>
+      <td><span class="mono">${esc(sys.system_id)}</span><br>${esc(sys.name)}</td>
+      <td>${esc(sys.location)}</td>
+      <td>${esc(sys.country_code)}</td>
+      <td>${coords}</td>
+      <td>${lastCrawl}</td>
+      <td${failCls}>${lastError}</td>
+      <td class="num">${stations}</td>
+      <td class="num">${bikes}</td>
+    </tr>`;
+    })
+    .join("\n");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Systems (${s.total})</title>
+  <style>${CSS}${STATUS_CSS}${SYSTEMS_CSS}</style>
+</head>
+<body>
+  <main>
+    <h1>Systems Directory</h1>
+    <p class="meta">Generated ${esc(s.generated_at)} | ${s.systems.length} shown</p>
+
+    <div class="cards">${summaryCards}</div>
+
+    <input class="search" type="text" placeholder="Filter by name, city, country, or system ID..." id="q" oninput="filterRows()">
+
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>System</th><th>City</th><th>Country</th>
+          <th>Centroid</th><th>Last Crawl</th><th>Last Error</th>
+          <th>Stations</th><th>Bikes</th>
+        </tr>
+      </thead>
+      <tbody id="tbody">
+        ${rows}
+      </tbody>
+    </table>
+
+    <p style="margin-top:1rem">
+      <a href="/systems/status">JSON</a> |
+      <a href="/systems/status?format=html">HTML</a> |
+      <a href="/ingest/status?format=html">Ingest Status</a> |
+      <a href="/">&larr; Home</a>
+    </p>
+  </main>
+  <script>
+    function filterRows(){
+      const q=document.getElementById("q").value.toLowerCase();
+      const rows=document.getElementById("tbody").getElementsByTagName("tr");
+      for(const r of rows){r.style.display=r.textContent.toLowerCase().includes(q)?"":"none";}
+    }
+  </script>
+</body>
+</html>`;
+}
+
 // ── Error page ──────────────────────────────────────────────────────
 
 export function errorPageHtml(message: string): string {
