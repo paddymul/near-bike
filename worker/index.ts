@@ -332,6 +332,8 @@ async function handleNearbyPage(
         name: r.name,
         system_id: r.system_id,
         type: r.type,
+        lat: r.lat,
+        lon: r.lon,
         distance_km: Math.round(r.distance_km * 1000) / 1000,
         capacity: r.capacity ?? null,
       })),

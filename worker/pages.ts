@@ -90,8 +90,42 @@ export interface NearbyResult {
   name: string;
   system_id: string;
   type: string;
+  lat: number;
+  lon: number;
   distance_km: number;
   capacity: number | null;
+}
+
+/**
+ * Compute compass bearing from point A to point B.
+ * Returns degrees 0–360 (0 = N, 90 = E, 180 = S, 270 = W).
+ */
+function bearing(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = Math.PI / 180;
+  const dLon = (lon2 - lon1) * toRad;
+  const y = Math.sin(dLon) * Math.cos(lat2 * toRad);
+  const x =
+    Math.cos(lat1 * toRad) * Math.sin(lat2 * toRad) -
+    Math.sin(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.cos(dLon);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+const COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+  "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"] as const;
+
+function compassDir(deg: number): string {
+  return COMPASS[Math.round(deg / 22.5) % 16]!;
+}
+
+/** Format distance + direction, e.g. "300m WSW" or "1.2km NE". */
+function distDir(queryLat: number, queryLon: number, r: NearbyResult): string {
+  const meters = r.distance_km * 1000;
+  const dist = meters < 1000
+    ? `${Math.round(meters)}m`
+    : `${r.distance_km}km`;
+  if (meters < 5) return dist; // too close for meaningful direction
+  const dir = compassDir(bearing(queryLat, queryLon, r.lat, r.lon));
+  return `${dist} ${dir}`;
 }
 
 export function nearbyPageHtml(
@@ -112,7 +146,7 @@ export function nearbyPageHtml(
             <td>${esc(r.name)}</td>
             <td>${esc(r.system_id)}</td>
             <td>${esc(r.type)}</td>
-            <td>${r.distance_km} km</td>
+            <td>${distDir(lat, lon, r)}</td>
             <td>${r.capacity ?? "\u2014"}</td>
           </tr>`,
       )
