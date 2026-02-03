@@ -93,7 +93,8 @@ export interface NearbyResult {
   lat: number;
   lon: number;
   distance_km: number;
-  capacity: number | null;
+  docks: number | null;
+  bikes: number | null;
 }
 
 /**
@@ -147,7 +148,8 @@ export function nearbyPageHtml(
             <td>${esc(r.system_id)}</td>
             <td>${esc(r.type)}</td>
             <td>${distDir(lat, lon, r)}</td>
-            <td>${r.capacity ?? "\u2014"}</td>
+            <td>${r.bikes ?? "\u2014"}</td>
+            <td>${r.docks ?? "\u2014"}</td>
           </tr>`,
       )
       .join("\n");
@@ -161,7 +163,8 @@ export function nearbyPageHtml(
           <th>System</th>
           <th>Type</th>
           <th>Distance</th>
-          <th>Capacity</th>
+          <th>Bikes</th>
+          <th>Docks</th>
         </tr>
       </thead>
       <tbody>

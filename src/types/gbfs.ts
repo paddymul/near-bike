@@ -135,6 +135,7 @@ export interface StationPoint {
   name: string;
   type: "station" | "vehicle";
   capacity?: number;
+  bikes?: number;
 }
 
 /**
@@ -147,7 +148,8 @@ export interface StationPoint {
  *   s:    index into the tile's systems[] table
  *   t:    index into the tile's types[] table (0 = "station", 1 = "vehicle")
  *   name: human-readable station/vehicle name
- *   cap?: station capacity (omitted for vehicles)
+ *   cap?: station capacity / total docks (omitted for vehicles)
+ *   bk?:  bikes available at this station (omitted for vehicles / when unknown)
  */
 export interface StationMeta {
   i: number;
@@ -155,6 +157,7 @@ export interface StationMeta {
   t: number;
   name: string;
   cap?: number;
+  bk?: number;
 }
 
 /**
@@ -199,6 +202,7 @@ export interface NearestResult {
   name: string;
   type: "station" | "vehicle";
   capacity?: number;
+  bikes?: number;
   distance_km: number;
   tile_key: string;
 }

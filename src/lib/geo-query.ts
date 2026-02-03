@@ -146,6 +146,7 @@ export async function queryNearest(
         name: meta.name,
         type: types[meta.t]!,
         capacity: meta.cap,
+        bikes: meta.bk,
         distance_km: dist,
         tile_key: boxKey,
       });

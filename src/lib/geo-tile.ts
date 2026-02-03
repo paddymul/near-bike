@@ -76,6 +76,17 @@ export function extractPoints(data: SystemStationData): StationPoint[] {
   const points: StationPoint[] = [];
   const systemId = data.system.system_id;
 
+  // Build station_id → num_bikes_available lookup from station_status
+  const bikesMap = new Map<string, number>();
+  const statuses = data.station_status?.data?.stations;
+  if (Array.isArray(statuses)) {
+    for (const s of statuses) {
+      if (typeof s.num_bikes_available === "number") {
+        bikesMap.set(s.station_id, s.num_bikes_available);
+      }
+    }
+  }
+
   // Extract stations (defensive: check array, coerce lat/lon to number)
   const stations = data.station_information?.data?.stations;
   if (Array.isArray(stations)) {
@@ -83,7 +94,7 @@ export function extractPoints(data: SystemStationData): StationPoint[] {
       const lat = Number(station.lat);
       const lon = Number(station.lon);
       if (!isFinite(lat) || !isFinite(lon)) continue;
-      points.push({
+      const point: StationPoint = {
         lat,
         lon,
         id: station.station_id,
@@ -91,7 +102,10 @@ export function extractPoints(data: SystemStationData): StationPoint[] {
         name: coerceName(station.name),
         type: "station",
         capacity: station.capacity,
-      });
+      };
+      const bikes = bikesMap.get(station.station_id);
+      if (bikes !== undefined) point.bikes = bikes;
+      points.push(point);
     }
   }
 
@@ -158,6 +172,9 @@ export function buildTile(points: StationPoint[]): ArrayBuffer {
     };
     if (p.capacity !== undefined) {
       meta.cap = p.capacity;
+    }
+    if (p.bikes !== undefined) {
+      meta.bk = p.bikes;
     }
     return meta;
   });
