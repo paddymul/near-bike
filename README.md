@@ -297,14 +297,48 @@ Python scripts in `scripts/` for analyzing the fetched data:
 
 ## Cloudflare Worker
 
-The same library functions are exposed as a Cloudflare Worker with KV caching.
+The entire system — ingest, tile building, and serving — runs on Cloudflare Workers. No external VPS needed. See [deploy.md](deploy.md) for full deployment instructions.
+
+### Architecture
+
+The Worker handles three concerns via separate handlers:
+
+- **`fetch`** — HTTP routes for queries and management
+- **`scheduled`** — cron triggers for ingest scheduling, tile planning, and catalog refresh
+- **`queue`** — consumers for per-system GBFS fetches and per-box tile building
+
+### Automated ingest pipeline
+
+```
+Cron (every 1 min)
+  ↓ reads scheduling state from KV, filters to due systems
+  ↓ enqueues one message per system → INGEST_QUEUE
+
+INGEST_QUEUE consumer
+  ↓ fetches GBFS feeds for one system (2-4 HTTP requests)
+  ↓ writes station data + system metadata to KV
+  ↓ if station geometry changed → sets plan:dirty flag
+
+Planner cron (every 10 min, if dirty)
+  ↓ loads system metadata from KV (~800 entries, ~800KB)
+  ↓ runs metadata-based box assignment (no raw points needed)
+  ↓ enqueues tile builds for changed boxes → TILE_QUEUE
+
+TILE_QUEUE consumer (per box)
+  ↓ loads station data for systems in this box from KV
+  ↓ builds KDBush tile (~6500 points, ~10ms CPU)
+  ↓ writes tile to KV
+```
+
+The metadata-based box assignment (`assignBoxesFromMeta`) runs the same split/merge algorithm as the CLI `assignPointsToBoxes`, but operates on per-system summaries (bbox, centroid, point count) instead of individual points. This makes it feasible to run on a single Worker invocation. Individual tiles are then built independently per box — each handles ~6500 points in <50ms, well within Worker limits.
 
 ### Local dev
 
 ```bash
-# Requires Node >= 20
 npx wrangler dev --port 8787
 ```
+
+Note: Queues and cron triggers don't fire automatically in `wrangler dev`. Use the manual routes (`/planner/run`, `/ingest/init`) to test the pipeline locally.
 
 ### Routes
 
@@ -317,13 +351,17 @@ npx wrangler dev --port 8787
 | `GET /systems/refresh` | Re-fetch systems.csv from GitHub, store in KV |
 | `GET /station/:system_id` | Fetch full station data (cached 24h in KV) |
 | `GET /availability/:system_id` | Refresh just availability using cached discovery |
+| `GET /ingest/init` | Seed scheduling state for all systems in KV |
+| `GET /ingest/status` | Show ingest scheduling summary |
+| `GET /planner/run` | Manually trigger box assignment planner |
 | `GET /api` | List available API routes |
 
 ### Example
 
 ```bash
-# Seed the catalog
+# Seed the catalog and initialize scheduling
 curl http://localhost:8787/systems/refresh
+curl http://localhost:8787/ingest/init
 
 # Fetch Dublin stations (caches in KV)
 curl http://localhost:8787/station/dublin
@@ -336,20 +374,28 @@ curl "http://localhost:8787/nearest?lat=53.3498&lon=-6.2603&k=5"
 
 # Or open the HTML UI in a browser
 open "http://localhost:8787/nearby?lat=53.3498&lon=-6.2603"
+
+# Manually trigger the planner
+curl http://localhost:8787/planner/run
 ```
-
-### Cron
-
-The worker includes a `scheduled` handler that refreshes the systems catalog. Uncomment the cron trigger in `wrangler.toml` to enable it.
 
 ### Deploy
 
+See [deploy.md](deploy.md) for full instructions. Quick start:
+
 ```bash
-# Create the KV namespace
-npx wrangler kv namespace create GBFS_KV
+# Create KV namespace + Queues
+pnpm exec wrangler kv namespace create GBFS_KV
+pnpm exec wrangler queues create closest-bike-ingest
+pnpm exec wrangler queues create closest-bike-tiles
+pnpm exec wrangler queues create closest-bike-dlq
 
 # Update wrangler.toml with the real namespace IDs, then:
-npx wrangler deploy
+pnpm exec wrangler deploy
+
+# Initialize
+curl https://<your-worker>.workers.dev/systems/refresh
+curl https://<your-worker>.workers.dev/ingest/init
 ```
 
 ## Tests
@@ -372,10 +418,12 @@ src/
     fetch-station-data.ts                # Pure fn: system → station/vehicle data
     fetch-availability.ts                # Pure fn: cached discovery → fresh availability
     box-assign.ts                        # Pure fn: assign points to bounding boxes
+    box-assign-meta.ts                   # Pure fn: metadata-based box assignment (for Workers)
     geo-tile.ts                          # Pure fn: tile building + binary serialization
     geo-query.ts                         # Pure fn: two-tier kNN query with box routing
     content-hash.ts                      # Pure fn: content hashing for change detection
-    ingest-db.ts                         # SQLite metadata DB for ingest pipeline
+    kv-scheduling.ts                     # KV-based scheduling state (for Workers)
+    ingest-db.ts                         # SQLite metadata DB for CLI ingest pipeline
     ingest-scheduler.ts                  # Batch ingest scheduling logic
     compact-parquet.ts                   # Parquet compaction for historical data
   scripts/
@@ -395,18 +443,24 @@ src/
     fetch-station-data.test.ts
     fetch-availability.test.ts
     box-assign.test.ts
+    box-assign-meta.test.ts
     geo-tile.test.ts
     geo-query.test.ts
     content-hash.test.ts
+    kv-scheduling.test.ts
     ingest-db.test.ts
     ingest-scheduler.test.ts
     compact-parquet.test.ts
 worker/
-  index.ts                               # Cloudflare Worker (routes + cron)
+  index.ts                               # Cloudflare Worker (routes + cron + queues)
+  ingest.ts                              # Queue consumer: per-system GBFS fetches
+  planner.ts                             # Box assignment planner (metadata-based)
+  tile-builder.ts                        # Queue consumer: per-box tile building
   pages.ts                               # Server-rendered HTML pages
   index.test.ts                          # Worker tests with mock KV
   tsconfig.json                          # Worker-specific TS config
-wrangler.toml                            # Wrangler configuration
+wrangler.toml                            # Wrangler configuration (KV + Queues + crons)
+deploy.md                                # Full deployment guide
 data/                                    # Fetched data (gitignored)
   stations/                              #   Per-system station data JSON files
   availability/                          #   Per-system availability JSON files

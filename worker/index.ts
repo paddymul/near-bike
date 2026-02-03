@@ -1,17 +1,28 @@
 /**
  * Cloudflare Worker entry point.
  *
- * Exposes the same library functions used by the CLI scripts as HTTP
- * endpoints and cron-triggered jobs, with KV for caching.
+ * Handles three concerns:
+ *   1. HTTP routes — query API, HTML pages, system/station endpoints
+ *   2. Cron triggers — enqueue due systems, run planner, refresh catalog
+ *   3. Queue consumers — ingest (GBFS fetches) and tile building
  *
  * Routes:
- *   GET /systems                        — cached systems catalog
- *   GET /systems/refresh                — re-fetch systems catalog from GitHub
- *   GET /station/:system_id             — fetch full station data for a system
- *   GET /availability/:system_id        — refresh availability for a system
+ *   GET /                              — landing page with geolocation
+ *   GET /nearby?lat=&lon=              — server-rendered HTML (10 nearest)
+ *   GET /nearest?lat=&lon=&k=          — JSON API (default k=5)
+ *   GET /api                           — list available routes
+ *   GET /systems                       — cached systems catalog
+ *   GET /systems/refresh               — re-fetch systems catalog from GitHub
+ *   GET /station/:system_id            — fetch full station data for a system
+ *   GET /availability/:system_id       — refresh availability for a system
+ *   GET /ingest/init                   — seed schedule entries from catalog
+ *   GET /ingest/status                 — scheduling state summary
+ *   GET /planner/run                   — manually trigger box planner
  *
- * Cron:
- *   Scheduled trigger refreshes the systems catalog into KV.
+ * Crons:
+ *   * * * * *       — every minute: enqueue due systems for ingest
+ *   *\/10 * * * *   — every 10 min: run planner if dirty
+ *   0 3 * * *       — daily: refresh systems catalog
  */
 
 import { fetchSystemsCatalog } from "../src/lib/fetch-systems-catalog.js";
@@ -27,6 +38,16 @@ import {
   nearbyPageHtml,
   errorPageHtml,
 } from "./pages.js";
+import {
+  listDueSystems,
+  initializeSchedules,
+  getScheduleIndex,
+  getScheduleEntry,
+  type KVStore,
+} from "../src/lib/kv-scheduling.js";
+import { handleIngestMessage, type IngestMessage } from "./ingest.js";
+import { runPlannerIfDirty, runPlanner, type TileBuildMessage } from "./planner.js";
+import { handleTileBuildMessage } from "./tile-builder.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -44,6 +65,8 @@ const kvTileKey = (key: string) => `tile:${key}`;
 
 export interface Env {
   GBFS_KV: KVNamespace;
+  INGEST_QUEUE: Queue;
+  TILE_QUEUE: Queue;
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -268,6 +291,83 @@ async function handleNearbyPage(
   );
 }
 
+// ── Ingest management routes ─────────────────────────────────────────
+
+async function handleIngestInit(env: Env): Promise<Response> {
+  const catalog = await loadCatalog(env.GBFS_KV);
+  if (!catalog) {
+    return jsonError(
+      "Systems catalog not yet fetched. Hit /systems/refresh first.",
+      404,
+    );
+  }
+
+  const kv = env.GBFS_KV as unknown as KVStore;
+  const created = await initializeSchedules(kv, catalog);
+  return json({
+    ok: true,
+    total_systems: catalog.systems.length,
+    created,
+  });
+}
+
+async function handleIngestStatus(env: Env): Promise<Response> {
+  const kv = env.GBFS_KV as unknown as KVStore;
+  const systemIds = await getScheduleIndex(kv);
+
+  let enabled = 0;
+  let withSuccesses = 0;
+  let withFailures = 0;
+  let totalConsecutiveFails = 0;
+
+  for (const id of systemIds) {
+    const entry = await getScheduleEntry(kv, id);
+    if (!entry) continue;
+    if (entry.enabled) enabled++;
+    if (entry.last_success_at) withSuccesses++;
+    if (entry.consecutive_fails > 0) {
+      withFailures++;
+      totalConsecutiveFails += entry.consecutive_fails;
+    }
+  }
+
+  return json({
+    total_systems: systemIds.length,
+    enabled,
+    with_successes: withSuccesses,
+    with_failures: withFailures,
+    total_consecutive_fails: totalConsecutiveFails,
+  });
+}
+
+async function handlePlannerRun(env: Env): Promise<Response> {
+  const result = await runPlanner(env);
+  return json({ ok: true, ...result });
+}
+
+// ── Cron: enqueue due systems ────────────────────────────────────────
+
+async function enqueueDueSystems(env: Env): Promise<void> {
+  const kv = env.GBFS_KV as unknown as KVStore;
+  const catalog = await loadCatalog(env.GBFS_KV);
+  if (!catalog) return;
+
+  const now = new Date();
+  const due = await listDueSystems(kv, now);
+
+  for (const entry of due) {
+    const system = findSystem(catalog, entry.system_id);
+    if (!system) continue;
+
+    const msg: IngestMessage = {
+      system_id: entry.system_id,
+      auto_discovery_url: system.auto_discovery_url,
+      system,
+    };
+    await env.INGEST_QUEUE.send(msg);
+  }
+}
+
 // ── Router ──────────────────────────────────────────────────────────
 
 function matchRoute(
@@ -279,6 +379,9 @@ function matchRoute(
   if (pathname === "/systems") return { handler: "getSystems" };
   if (pathname === "/systems/refresh") return { handler: "refreshSystems" };
   if (pathname === "/nearest") return { handler: "getNearest" };
+  if (pathname === "/ingest/init") return { handler: "ingestInit" };
+  if (pathname === "/ingest/status") return { handler: "ingestStatus" };
+  if (pathname === "/planner/run") return { handler: "plannerRun" };
 
   const stationMatch = pathname.match(/^\/station\/([^/]+)$/);
   if (stationMatch) return { handler: "getStation", param: stationMatch[1] };
@@ -332,6 +435,9 @@ export default {
             "GET /station/:system_id",
             "GET /availability/:system_id",
             "GET /nearest?lat=&lon=&k=",
+            "GET /ingest/init",
+            "GET /ingest/status",
+            "GET /planner/run",
           ],
         });
       case "getSystems":
@@ -344,16 +450,54 @@ export default {
         return handleGetAvailability(env.GBFS_KV, route.param!);
       case "getNearest":
         return handleGetNearest(env.GBFS_KV, url);
+      case "ingestInit":
+        return handleIngestInit(env);
+      case "ingestStatus":
+        return handleIngestStatus(env);
+      case "plannerRun":
+        return handlePlannerRun(env);
       default:
         return jsonError("Not found", 404);
     }
   },
 
   async scheduled(
-    _event: ScheduledEvent,
+    event: ScheduledEvent,
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
-    ctx.waitUntil(refreshCatalog(env.GBFS_KV));
+    if (event.cron === "0 3 * * *") {
+      // Daily: refresh systems catalog
+      ctx.waitUntil(refreshCatalog(env.GBFS_KV));
+    } else if (event.cron === "*/10 * * * *") {
+      // Every 10 min: run planner if dirty
+      ctx.waitUntil(runPlannerIfDirty(env));
+    } else {
+      // Every minute (default): enqueue due systems
+      ctx.waitUntil(enqueueDueSystems(env));
+    }
+  },
+
+  async queue(
+    batch: MessageBatch<IngestMessage | TileBuildMessage>,
+    env: Env,
+  ): Promise<void> {
+    for (const msg of batch.messages) {
+      try {
+        const body = msg.body;
+
+        if ("auto_discovery_url" in body) {
+          // Ingest message: fetch one system's GBFS data
+          await handleIngestMessage(body as IngestMessage, env);
+        } else if ("system_ids" in body) {
+          // Tile build message: build one box's tile
+          await handleTileBuildMessage(body as TileBuildMessage, env);
+        }
+
+        msg.ack();
+      } catch {
+        msg.retry();
+      }
+    }
   },
 };

@@ -1,20 +1,34 @@
 # Deploying closest-bike to Cloudflare
 
-## Prerequisites
+Two deployment modes: **Workers-only** (everything on Cloudflare) or **hybrid** (CLI ingest + Workers serving).
+
+---
+
+## Mode A: Workers-only (recommended)
+
+Everything runs on Cloudflare Workers — ingest, tile building, and serving. No external VPS needed.
+
+### Prerequisites
 
 - [Node.js](https://nodejs.org/) (v18+)
 - [pnpm](https://pnpm.io/)
-- A [Cloudflare account](https://dash.cloudflare.com/sign-up) with Workers and KV enabled
+- A [Cloudflare account](https://dash.cloudflare.com/sign-up) (Workers paid plan for Queues + cron)
 - `wrangler` CLI (installed as a dev dependency: `pnpm exec wrangler`)
 
-## 1. Create the KV namespace
+### 1. Create KV namespace and Queues
 
 ```bash
+# KV namespace
 pnpm exec wrangler kv namespace create GBFS_KV
 pnpm exec wrangler kv namespace create GBFS_KV --preview
+
+# Queues
+pnpm exec wrangler queues create closest-bike-ingest
+pnpm exec wrangler queues create closest-bike-tiles
+pnpm exec wrangler queues create closest-bike-dlq
 ```
 
-This outputs namespace IDs. Update `wrangler.toml` with the real values:
+Update `wrangler.toml` with the KV namespace IDs:
 
 ```toml
 [[kv_namespaces]]
@@ -23,9 +37,154 @@ id = "<production-id>"
 preview_id = "<preview-id>"
 ```
 
-## 2. Build the geo-index tiles locally
+The Queue names in `wrangler.toml` are already configured.
 
-The tile-building pipeline runs on Node.js (not in the Worker). Run the full pipeline before deploying:
+### 2. Deploy the Worker
+
+```bash
+pnpm exec wrangler deploy
+```
+
+This deploys `worker/index.ts` with all three handlers:
+- **fetch** — HTTP routes for queries and management
+- **scheduled** — cron triggers for ingest scheduling and catalog refresh
+- **queue** — consumers for ingest and tile building
+
+### 3. Initialize the system
+
+After the first deploy, seed the catalog and schedule entries:
+
+```bash
+# Fetch the GBFS systems catalog from MobilityData
+curl https://<your-worker>.workers.dev/systems/refresh
+
+# Create scheduling state for all systems in KV
+curl https://<your-worker>.workers.dev/ingest/init
+```
+
+The cron triggers will now start automatically:
+- **Every minute**: enqueue due systems for GBFS fetching
+- **Every 10 minutes**: run the box planner if station data changed
+- **Daily at 03:00 UTC**: refresh the systems catalog
+
+### 4. Verify it's working
+
+```bash
+# Check ingest status
+curl https://<your-worker>.workers.dev/ingest/status
+
+# After tiles are built, query nearest stations
+curl "https://<your-worker>.workers.dev/nearest?lat=48.8566&lon=2.3522&k=5"
+```
+
+### 5. Custom domain (optional)
+
+```toml
+routes = [
+  { pattern = "bikes.yourdomain.com/*", zone_name = "yourdomain.com" }
+]
+```
+
+### How it works
+
+```
+Cron (every 1 min)
+  ↓ reads schedule:* from KV, filters to due systems
+  ↓ enqueues one message per system → INGEST_QUEUE
+
+INGEST_QUEUE consumer
+  ↓ fetches GBFS feeds for one system (2-4 HTTP requests)
+  ↓ writes station data to KV: station:{system_id}
+  ↓ computes system metadata (bbox, centroid, point count)
+  ↓ writes metadata to KV: meta:{system_id}
+  ↓ if station info changed → sets plan:dirty flag
+
+Planner cron (every 10 min, if dirty)
+  ↓ loads all system metadata from KV (~800 entries, ~800KB)
+  ↓ runs metadata-based box assignment (no raw points needed)
+  ↓ diffs against previous plan
+  ↓ enqueues tile builds for changed boxes → TILE_QUEUE
+
+TILE_QUEUE consumer (per box)
+  ↓ loads station data for systems in this box from KV
+  ↓ builds KDBush tile (~6500 points, ~10ms CPU)
+  ↓ writes tile to KV: tile:{boxId}
+  ↓ final message rebuilds box-index
+```
+
+### KV key layout
+
+| Key | Value |
+|-----|-------|
+| `systems:catalog` | Systems catalog JSON |
+| `schedule:index` | List of all system IDs |
+| `schedule:{system_id}` | Scheduling config + last fetch times + backoff state |
+| `meta:{system_id}` | System bbox, centroid, point count (~100 bytes) |
+| `plan:boxes` | Box assignment plan (boxId → system_ids mapping) |
+| `plan:dirty` | Flag set when station data changes |
+| `station:{system_id}` | Full GBFS station data (24h TTL) |
+| `tile:{boxId}` | Binary KDBush tile (~300-600KB) |
+| `tile:box-index` | Box routing index (~5KB) |
+
+### Why this fits in Workers
+
+| Concern | How it's handled |
+|---------|-----------------|
+| Long-running ingest loop | Decomposed into cron + per-system queue messages |
+| SQLite scheduling DB | Replaced with KV entries (per-system JSON, ~200 bytes each) |
+| 600K points for box assignment | Replaced with system-level metadata (~800 entries, ~100 bytes each) |
+| 97MB tile build | Each tile built independently (~6500 points, ~600KB, <50ms CPU) |
+| Filesystem snapshots | Skipped (KV is the source of truth; R2 can be added later) |
+
+### Manual operations
+
+```bash
+# Manually trigger the planner (instead of waiting for cron)
+curl https://<your-worker>.workers.dev/planner/run
+
+# Refresh the systems catalog on demand
+curl https://<your-worker>.workers.dev/systems/refresh
+
+# Re-initialize schedules (e.g., after catalog changes)
+curl https://<your-worker>.workers.dev/ingest/init
+```
+
+### Local development
+
+```bash
+# Run locally with Miniflare
+pnpm exec wrangler dev
+
+# Seed data locally
+curl http://localhost:8787/systems/refresh
+curl http://localhost:8787/ingest/init
+```
+
+Note: Queues and cron triggers don't fire automatically in `wrangler dev`. Use the manual routes (`/planner/run`, etc.) to test the pipeline locally.
+
+---
+
+## Mode B: Hybrid (CLI ingest + Workers serving)
+
+Run the ingest pipeline and tile building locally (or on a VPS/CI), then upload tiles to KV for the Worker to serve.
+
+### Prerequisites
+
+- [Node.js](https://nodejs.org/) (v18+)
+- [pnpm](https://pnpm.io/)
+- A [Cloudflare account](https://dash.cloudflare.com/sign-up) with Workers and KV enabled
+- `wrangler` CLI (installed as a dev dependency: `pnpm exec wrangler`)
+
+### 1. Create the KV namespace
+
+```bash
+pnpm exec wrangler kv namespace create GBFS_KV
+pnpm exec wrangler kv namespace create GBFS_KV --preview
+```
+
+Update `wrangler.toml` with the real namespace IDs.
+
+### 2. Build the geo-index tiles locally
 
 ```bash
 pnpm fetch-systems                    # download GBFS systems catalog
@@ -35,9 +194,7 @@ pnpm build-tiles                      # build KDBush binary tiles
 
 This produces `data/tiles/box-index.bin` and ~120 `data/tiles/box-*.bin` files (~97 MB total).
 
-## 3. Upload tiles to KV
-
-Bulk-upload the binary tiles into the `GBFS_KV` namespace. Each tile is stored with the key convention `tile:<filename-without-extension>`:
+### 3. Upload tiles to KV
 
 ```bash
 # Upload box-index
@@ -53,34 +210,19 @@ for f in data/tiles/box-*.bin; do
 done
 ```
 
-## 4. Enable the cron trigger (optional)
-
-Uncomment the cron line in `wrangler.toml` to auto-refresh the systems catalog daily:
-
-```toml
-[triggers]
-crons = ["0 3 * * *"]
-```
-
-## 5. Deploy the Worker
+### 4. Deploy the Worker
 
 ```bash
 pnpm exec wrangler deploy
 ```
 
-This deploys `worker/index.ts` as the `closest-bike` Worker.
-
-## 6. Seed the systems catalog
-
-After the first deploy, the systems catalog KV entry is empty. Trigger an initial fetch:
+### 5. Seed the systems catalog
 
 ```bash
 curl https://<your-worker>.workers.dev/systems/refresh
 ```
 
-Or wait for the cron trigger if you enabled it.
-
-## 7. Custom domain (optional)
+### 6. Custom domain (optional)
 
 Add a custom domain via the Cloudflare dashboard under **Workers & Pages > closest-bike > Settings > Domains & Routes**, or in `wrangler.toml`:
 
@@ -90,7 +232,7 @@ routes = [
 ]
 ```
 
-## Updating tiles
+### Updating tiles
 
 When station data changes (new systems, station relocations), re-run the pipeline and re-upload:
 
@@ -100,64 +242,15 @@ pnpm rebuild-index              # only rebuilds if station data changed
 # then re-upload changed tiles to KV (same for-loop as step 3)
 ```
 
----
+### Running the continuous ingest daemon
 
-## Can crawling and re-indexing run on Cloudflare Workers?
+For ongoing data collection with time-series snapshots:
 
-**Short answer: no, not with the current architecture.** The ingest pipeline and tile-building process have requirements that exceed what Workers can provide.
+```bash
+pnpm fetch-systems       # prerequisite: need the systems catalog
+pnpm ingest-init         # initialize SQLite metadata DB
+pnpm ingest              # run continuous ingest loop (Ctrl+C to stop)
+pnpm ingest -- --once    # or: single pass then exit
+```
 
-### Why Workers can't run the ingest pipeline
-
-| Constraint | Workers limit | Ingest requirement |
-|---|---|---|
-| **CPU time** | 30s (paid plan) | Continuous loop fetching 1200+ systems |
-| **Memory** | 128 MB | SQLite metadata DB alone is 45 MB |
-| **Execution model** | Request/response or short cron | Long-running daemon with 5s polling loop |
-| **File system** | None | Reads/writes `data/stations/`, `data/snapshots/`, `ingest.db` |
-| **Dependencies** | No native modules | `sql.js` loads a WASM SQLite binary (works, but tight on memory with 45 MB DB) |
-| **Outbound requests** | 1000/invocation | A single pass may hit 1200+ GBFS endpoints |
-
-The ingest script (`src/scripts/ingest.ts`) is a long-running Node.js process that:
-- Maintains a persistent SQLite database for scheduling, change detection, and logging
-- Runs continuously with a 5-second polling loop
-- Fetches 20 systems in parallel per batch, with per-host rate limiting
-- Writes time-bucketed JSON snapshots to the filesystem
-- Uses `Buffer`, `fs`, and `process` APIs throughout
-
-### Why Workers can't build tiles
-
-The tile builder (`src/scripts/build-tiles.ts`) processes ~600K geographic points:
-- Reads ~800 JSON files from disk
-- Builds KDBush spatial indexes (CPU-intensive, memory-intensive)
-- Writes ~97 MB of binary tile data
-
-This exceeds Workers' CPU time and memory limits.
-
-### Alternatives for running crawling on Cloudflare
-
-If you want to keep everything in the Cloudflare ecosystem:
-
-**Cloudflare Workers + Queues + Durable Objects (partial fit)**
-- Use a Cron Trigger to kick off a crawl schedule
-- Fan out individual system fetches to a Queue (each system = one message)
-- Each Queue consumer fetches a single GBFS system (stays within per-invocation limits)
-- Store results in KV or R2 instead of the filesystem
-- Problem: still no SQLite for scheduling metadata, and tile-building still won't fit
-
-**Cloudflare Workers + R2 for snapshots**
-- Replace filesystem snapshot writes with R2 object puts
-- Feasible for the fetch-and-store part, but the scheduling/orchestration layer needs rethinking
-
-**Best practical approach: external compute for ingest, Workers for serving**
-- Run `pnpm ingest` on a VPS, cron job, or CI/CD pipeline (GitHub Actions, etc.)
-- Run `pnpm build-tiles` and upload results to KV
-- The Worker handles only the serving layer (queries, HTML pages, availability refreshes)
-- This is what the current architecture is designed for
-
-### What the Worker already handles well
-
-The Worker is well-suited for the serving layer:
-- `/nearest` and `/nearby` — spatial queries via KV-cached tiles (2 KV reads, sub-millisecond CPU)
-- `/systems` and `/systems/refresh` — catalog caching
-- `/station/:id` and `/availability/:id` — on-demand GBFS fetches with 24h KV cache
-- Cron trigger — lightweight daily catalog refresh
+The ingest daemon writes snapshots to `data/snapshots/` and logs to `data/ingest.db`. Use `pnpm compact` to compress snapshots to Parquet for long-term storage.
