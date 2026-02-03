@@ -334,7 +334,29 @@ export function ingestStatusPageHtml(data: IngestStatusData): string {
 
     ${neverSection}
 
-    <p style="margin-top:1.5rem">
+    <details style="margin-top:1.5rem">
+      <summary style="cursor:pointer;font-weight:600">Glossary</summary>
+      <dl style="margin-top:0.5rem;line-height:1.6">
+        <dt><strong>Plan Dirty</strong></dt>
+        <dd>A system's station geometry (station_information feed) changed since the last planner run.
+            The planner needs to re-run to update box assignments and rebuild affected tiles.
+            In local dev, run <code>curl "http://localhost:8787/planner/run?sync=true"</code>.
+            In production, the 10-minute cron handles this automatically.</dd>
+        <dt><strong>Tiles N/M</strong></dt>
+        <dd>N tiles currently exist in KV out of M boxes in the current plan.
+            Missing tiles need to be built by running the planner with sync mode (local)
+            or waiting for the tile-build queue (production).</dd>
+        <dt><strong>Never Fetched</strong></dt>
+        <dd>Systems that have schedule entries (from <code>/ingest/init</code>) but have
+            never been successfully crawled. Run <code>/ingest/run?sync=true&amp;limit=N</code>
+            to fetch them.</dd>
+        <dt><strong>Consecutive Fails</strong></dt>
+        <dd>Number of fetch attempts that failed in a row. Triggers exponential backoff
+            (doubles each failure, max 1 hour) before the system is retried.</dd>
+      </dl>
+    </details>
+
+    <p style="margin-top:1rem">
       <a href="/ingest/status">JSON</a> |
       <a href="/ingest/status?format=html">HTML</a> |
       <a href="/">&larr; Home</a>

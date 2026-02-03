@@ -82,6 +82,7 @@ function json(data: unknown, status = 200): Response {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-cache",
     },
   });
 }
@@ -93,7 +94,10 @@ function jsonError(message: string, status = 400): Response {
 function html(body: string, status = 200): Response {
   return new Response(body, {
     status,
-    headers: { "Content-Type": "text/html; charset=utf-8" },
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-cache",
+    },
   });
 }
 
@@ -493,7 +497,19 @@ async function handleIngestRun(env: Env, url: URL): Promise<Response> {
   const kv = env.GBFS_KV as unknown as KVStore;
   const now = new Date();
   const due = await listDueSystems(kv, now);
+
+  // Prioritise never-fetched systems so new crawls happen before re-fetches
+  due.sort((a, b) => {
+    const aNew = a.last_success_at === null ? 0 : 1;
+    const bNew = b.last_success_at === null ? 0 : 1;
+    if (aNew !== bNew) return aNew - bNew;
+    return a.priority - b.priority;
+  });
+
   const batch = due.slice(0, limit);
+  const neverFetchedInBatch = batch.filter(
+    (e) => e.last_success_at === null,
+  ).length;
 
   let fetched = 0;
   let failed = 0;
@@ -522,6 +538,7 @@ async function handleIngestRun(env: Env, url: URL): Promise<Response> {
     fetched,
     failed,
     limit,
+    never_fetched_in_batch: neverFetchedInBatch,
   });
 }
 

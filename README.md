@@ -332,6 +332,13 @@ TILE_QUEUE consumer (per box)
 
 The metadata-based box assignment (`assignBoxesFromMeta`) runs the same split/merge algorithm as the CLI `assignPointsToBoxes`, but operates on per-system summaries (bbox, centroid, point count) instead of individual points. This makes it feasible to run on a single Worker invocation. Individual tiles are then built independently per box — each handles ~6500 points in <50ms, well within Worker limits.
 
+### Key concepts
+
+- **Plan Dirty** — When a system's station geometry changes (detected via content hash of the `station_information` feed), the ingest handler sets a `plan:dirty` flag in KV. This tells the planner cron (every 10 min) that box assignments need recalculating and affected tiles need rebuilding. In local dev, clear it manually with `/planner/run?sync=true`.
+- **Tiles N/M** — N tiles currently exist in KV out of M boxes in the current plan. Missing tiles need to be built by running the planner (which builds tiles for changed boxes).
+- **Sync mode (`?sync=true`)** — Queues don't process in `wrangler dev`, so sync mode runs the pipeline inline: `/ingest/run?sync=true` fetches systems directly, `/planner/run?sync=true` runs the planner and builds tiles in the same request. Not needed in production where queues handle this.
+- **Schedule intervals** — Each system has `base_interval_s` (300s), `rush_interval_s` (120s), and `quiet_interval_s` (900s). The planner picks the interval based on time of day. After consecutive failures, exponential backoff kicks in (doubles each failure, max 1 hour).
+
 ### Local dev
 
 ```bash
@@ -377,7 +384,7 @@ Note: Cron triggers enqueue to queues which don't process locally — the `?sync
 | `GET /station/:system_id` | Fetch full station data (cached 24h in KV) |
 | `GET /availability/:system_id` | Refresh just availability using cached discovery |
 | `GET /ingest/init` | Seed scheduling state for all systems in KV |
-| `GET /ingest/status` | Show ingest scheduling summary |
+| `GET /ingest/status?format=html&n=30` | Ingest dashboard — JSON (default) or HTML, n=rows |
 | `GET /ingest/run?sync=true&limit=N` | Fetch N due systems inline (local dev) |
 | `GET /planner/run?sync=true` | Run planner + build tiles inline (local dev) |
 | `GET /api` | List available API routes |
