@@ -52,6 +52,7 @@ import {
   type KVStore,
   type ScheduleEntry,
 } from "../src/lib/kv-scheduling.js";
+import { getInterval, getBackoffMs } from "../src/lib/ingest-scheduler.js";
 import { handleIngestMessage, type IngestMessage } from "./ingest.js";
 import { runPlannerIfDirty, runPlanner, type TileBuildMessage } from "./planner.js";
 import { handleTileBuildMessage, buildSingleTile, rebuildBoxIndex } from "./tile-builder.js";
@@ -125,6 +126,20 @@ function timeAgo(iso: string): string {
   if (h < 24) return `${h}h ${m % 60}m ago`;
   const d = Math.floor(h / 24);
   return `${d}d ${h % 24}h ago`;
+}
+
+/** Human-readable duration until a future timestamp. */
+function timeUntil(futureMs: number, nowMs: number): string {
+  const ms = futureMs - nowMs;
+  if (ms <= 0) return "now";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h`;
 }
 
 /** Find a system by system_id in the catalog. */
@@ -436,6 +451,33 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
       enabled: e.enabled,
     }));
 
+  // Upcoming crawl targets: systems not yet due, sorted by next-due time
+  const now = new Date();
+  const nowMs = now.getTime();
+  const upcoming = entries
+    .filter((e) => e.enabled && e.last_success_at !== null)
+    .map((e) => {
+      const intervalS = getInterval(e, now);
+      const lastMs = new Date(e.last_success_at!).getTime();
+      // Account for backoff on failing systems
+      const backoffMs = getBackoffMs(e.consecutive_fails);
+      const nextDueMs = Math.max(
+        lastMs + intervalS * 1000,
+        e.last_failure_at ? new Date(e.last_failure_at).getTime() + backoffMs : 0,
+      );
+      return {
+        system_id: e.system_id,
+        last_success_at: e.last_success_at!,
+        interval_s: intervalS,
+        next_due_at: new Date(nextDueMs).toISOString(),
+        due_in: timeUntil(nextDueMs, nowMs),
+        overdue: nextDueMs <= nowMs,
+        host: e.host,
+      };
+    })
+    .sort((a, b) => a.next_due_at.localeCompare(b.next_due_at))
+    .slice(0, n);
+
   const data: IngestStatusData = {
     generated_at: new Date().toISOString(),
     n,
@@ -459,6 +501,7 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
     oldest_crawls: oldestCrawls,
     failing_systems: failingSystems,
     never_fetched: neverFetchedList,
+    upcoming_crawls: upcoming,
   };
 
   if (wantsHtml) {

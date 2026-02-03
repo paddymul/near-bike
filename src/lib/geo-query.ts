@@ -57,15 +57,16 @@ function resolveBoxKey(
 ): string | null {
   if (boxIndex.metadata.length === 0) return null;
 
-  // Linear scan: check every box's bbox for containment
+  // Linear scan: check every box's bbox for containment.
+  // Tiebreak by distance to bbox center (derived from bbox, not from
+  // KDBush coords which are spatially reordered after finish()).
   let bestKey: string | null = null;
   let bestDist = Infinity;
 
-  for (let i = 0; i < boxIndex.metadata.length; i++) {
-    const meta = boxIndex.metadata[i]!;
+  for (const meta of boxIndex.metadata) {
     if (pointInBbox(lat, lon, meta.bbox)) {
-      const centerLon = boxIndex.index.coords[2 * i]!;
-      const centerLat = boxIndex.index.coords[2 * i + 1]!;
+      const centerLat = (meta.bbox.minLat + meta.bbox.maxLat) / 2;
+      const centerLon = (meta.bbox.minLon + meta.bbox.maxLon) / 2;
       const dist = haversineKm(lat, lon, centerLat, centerLon);
       if (dist < bestDist) {
         bestDist = dist;
@@ -116,7 +117,15 @@ export async function queryNearest(
     const { index, metadata } = parseTile(buffer);
     const { systems, types, points } = metadata;
 
-    // geokdbush.around returns indices sorted by distance
+    // Build inverse map: original insertion ID → spatial position in coords[].
+    // KDBush.finish() reorders points spatially; ids[spatialPos] = originalId.
+    // around() returns original insertion IDs, but coords[] is in spatial order.
+    const idToPos = new Uint32Array(index.ids.length);
+    for (let p = 0; p < index.ids.length; p++) {
+      idToPos[index.ids[p]] = p;
+    }
+
+    // geokdbush.around returns original insertion IDs sorted by distance
     const indices = around(index, lon, lat, k);
 
     const results: NearestResult[] = [];
@@ -124,8 +133,9 @@ export async function queryNearest(
       const meta = points[idx];
       if (!meta) continue;
 
-      const pointLon = index.coords[2 * idx]!;
-      const pointLat = index.coords[2 * idx + 1]!;
+      const pos = idToPos[idx]!;
+      const pointLon = index.coords[2 * pos]!;
+      const pointLat = index.coords[2 * pos + 1]!;
       const dist = distance(lon, lat, pointLon, pointLat);
 
       results.push({

@@ -244,4 +244,124 @@ describe("queryNearest", () => {
       expect(results.length).toBeGreaterThan(0);
     });
   });
+
+  describe("KDBush reordering (many-point tiles)", () => {
+    /**
+     * KDBush.finish() spatially reorders points — coords[] positions no
+     * longer match insertion indices.  around() returns original insertion
+     * IDs, so reading coords[2*id] gives the wrong point unless we map
+     * through the ids[] array.  These tests use enough points (200+) to
+     * trigger the reordering and verify coordinates and metadata stay
+     * aligned.
+     */
+    function buildLargeTestEnv() {
+      // Generate 200 points clustered around 4 cities
+      const cities = [
+        { system: "sys_nyc",   baseLat: 40.71, baseLon: -74.01 },
+        { system: "sys_paris", baseLat: 48.86, baseLon:   2.35 },
+        { system: "sys_tokyo", baseLat: 35.68, baseLon: 139.69 },
+        { system: "sys_syd",   baseLat: -33.87, baseLon: 151.21 },
+      ];
+      const allPoints: typeof import("../lib/geo-tile.js").extractPoints extends
+        (...args: any[]) => infer R ? R[number][] : never = [];
+
+      for (const city of cities) {
+        for (let i = 0; i < 50; i++) {
+          allPoints.push({
+            lat: city.baseLat + (i % 10) * 0.002 - 0.01,
+            lon: city.baseLon + Math.floor(i / 10) * 0.002 - 0.005,
+            id: `${city.system}_${i}`,
+            system_id: city.system,
+            name: `${city.system} Station ${i}`,
+            type: "station" as const,
+            capacity: 20,
+          });
+        }
+      }
+
+      const boxes = assignPointsToBoxes(allPoints, 5000);
+      const tiles = new Map<string, ArrayBuffer>();
+      for (const box of boxes) {
+        if (box.points.length > 0) {
+          tiles.set(box.boxId, buildTile(box.points));
+        }
+      }
+      const boxIndex = parseBoxIndex(buildBoxIndex(boxes));
+      return { boxIndex, tiles, allPoints, boxes };
+    }
+
+    it("returns correct coordinates for the nearest point (not spatially shifted)", async () => {
+      const { boxIndex, tiles, allPoints } = buildLargeTestEnv();
+
+      // Query right on top of the first NYC point
+      const target = allPoints[0]!;
+      const results = await queryNearest(
+        target.lat, target.lon, 1, boxIndex, makeLoadTile(tiles),
+      );
+
+      expect(results).toHaveLength(1);
+      // The returned lat/lon must match the actual point, not some other
+      // point that KDBush sorted to the same index position.
+      expect(results[0]!.lat).toBeCloseTo(target.lat, 4);
+      expect(results[0]!.lon).toBeCloseTo(target.lon, 4);
+      expect(results[0]!.distance_km).toBeLessThan(0.01);
+    });
+
+    it("returns correct system_id and name aligned with coordinates", async () => {
+      const { boxIndex, tiles } = buildLargeTestEnv();
+
+      // Query in Paris
+      const results = await queryNearest(48.86, 2.35, 5, boxIndex, makeLoadTile(tiles));
+      expect(results.length).toBeGreaterThan(0);
+
+      for (const r of results) {
+        expect(r.system_id).toBe("sys_paris");
+        // Verify the coordinates are actually near Paris, not some
+        // other city's points that got spatially remapped.
+        expect(r.lat).toBeGreaterThan(48.0);
+        expect(r.lat).toBeLessThan(49.0);
+        expect(r.lon).toBeGreaterThan(2.0);
+        expect(r.lon).toBeLessThan(3.0);
+        expect(r.distance_km).toBeLessThan(5);
+      }
+    });
+
+    it("returns correct coordinates for every city", async () => {
+      const { boxIndex, tiles } = buildLargeTestEnv();
+
+      const queries = [
+        { lat: 40.71, lon: -74.01, system: "sys_nyc" },
+        { lat: 48.86, lon: 2.35,   system: "sys_paris" },
+        { lat: 35.68, lon: 139.69, system: "sys_tokyo" },
+        { lat: -33.87, lon: 151.21, system: "sys_syd" },
+      ];
+
+      for (const q of queries) {
+        const results = await queryNearest(
+          q.lat, q.lon, 3, boxIndex, makeLoadTile(tiles),
+        );
+        expect(results.length).toBeGreaterThan(0);
+        expect(results[0]!.system_id).toBe(q.system);
+        expect(results[0]!.distance_km).toBeLessThan(5);
+        // Coordinates should be near the query point
+        expect(Math.abs(results[0]!.lat - q.lat)).toBeLessThan(0.05);
+        expect(Math.abs(results[0]!.lon - q.lon)).toBeLessThan(0.05);
+      }
+    });
+
+    it("distances are consistent with returned coordinates", async () => {
+      const { boxIndex, tiles } = buildLargeTestEnv();
+
+      const results = await queryNearest(48.86, 2.35, 10, boxIndex, makeLoadTile(tiles));
+      for (const r of results) {
+        // Recompute distance from query to returned coords
+        // They should be consistent (not mixing up different points)
+        const dlat = (48.86 - r.lat) * 111.32;
+        const dlon = (2.35 - r.lon) * 111.32 * Math.cos(48.86 * Math.PI / 180);
+        const approxKm = Math.sqrt(dlat * dlat + dlon * dlon);
+        // Allow some tolerance for haversine vs euclidean approximation
+        expect(Math.abs(r.distance_km - approxKm)).toBeLessThan(0.5);
+      }
+    });
+  });
 });

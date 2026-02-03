@@ -200,6 +200,15 @@ export interface IngestStatusData {
     enabled: boolean;
   }>;
   never_fetched: string[];
+  upcoming_crawls: Array<{
+    system_id: string;
+    last_success_at: string;
+    interval_s: number;
+    next_due_at: string;
+    due_in: string;
+    overdue: boolean;
+    host: string | null;
+  }>;
 }
 
 const STATUS_CSS = `
@@ -288,6 +297,14 @@ export function ingestStatusPageHtml(data: IngestStatusData): string {
     r.enabled ? "yes" : `<span class="warn">no</span>`,
   ]);
 
+  const upcomingRows = data.upcoming_crawls.map((r, i) => [
+    String(i + 1),
+    `<span class="mono">${esc(r.system_id)}</span>`,
+    r.overdue ? `<span class="warn">overdue</span>` : r.due_in,
+    `${r.interval_s}s`,
+    `<span class="mono dim">${esc(r.host ?? "\u2014")}</span>`,
+  ]);
+
   const neverSection =
     data.never_fetched.length === 0
       ? `<h2>Never Fetched</h2><p class="dim">All systems have been crawled at least once.</p>`
@@ -318,6 +335,12 @@ export function ingestStatusPageHtml(data: IngestStatusData): string {
       `Recent Crawls (${data.recent_crawls.length})`,
       ["#", "System", "Age", "Host", "Fails"],
       recentRows,
+    )}
+
+    ${tableSection(
+      `Upcoming Crawls (${data.upcoming_crawls.length})`,
+      ["#", "System", "Due In", "Interval", "Host"],
+      upcomingRows,
     )}
 
     ${tableSection(

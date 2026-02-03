@@ -13,6 +13,7 @@
     "ingest-status": "tsx src/scripts/ingest-status.ts",
     "compact": "tsx src/scripts/compact.ts",
     "rebuild-index": "tsx src/scripts/rebuild-index.ts",
+    "smoketest": "tsx src/scripts/smoketest-nearest.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
