@@ -335,7 +335,7 @@ The metadata-based box assignment (`assignBoxesFromMeta`) runs the same split/me
 ### Local dev
 
 ```bash
-npx wrangler dev --port 8787
+pnpm exec wrangler dev --port 8787
 ```
 
 Note: Queues and cron triggers don't fire automatically in `wrangler dev`. Use the manual routes (`/planner/run`, `/ingest/init`) to test the pipeline locally.
