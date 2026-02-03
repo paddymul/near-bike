@@ -59,7 +59,7 @@ export async function handleTileBuildMessage(
  * Loads each system's station data from KV, extracts geographic points,
  * builds a KDBush tile, and writes it to KV.
  */
-async function buildSingleTile(
+export async function buildSingleTile(
   boxId: string,
   systemIds: string[],
   env: TileBuilderEnv,
@@ -92,7 +92,7 @@ async function buildSingleTile(
  * (the buildBoxIndex function needs boxId, center, bbox, points.length),
  * and writes the index tile to KV.
  */
-async function rebuildBoxIndex(env: TileBuilderEnv): Promise<void> {
+export async function rebuildBoxIndex(env: TileBuilderEnv): Promise<void> {
   const planRaw = await env.GBFS_KV.get(PLAN_BOXES);
   if (!planRaw) return;
 

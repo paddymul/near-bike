@@ -152,15 +152,29 @@ curl https://<your-worker>.workers.dev/ingest/init
 ### Local development
 
 ```bash
-# Run locally with Miniflare (--test-scheduled exposes the /__scheduled endpoint)
-pnpm exec wrangler dev --test-scheduled
+# Requires Node.js v20+
+nvm use 20
 
-# Seed data locally
-curl http://localhost:8787/systems/refresh
-curl http://localhost:8787/ingest/init
+# Run locally with Miniflare
+pnpm exec wrangler dev --port 8787 --test-scheduled
 ```
 
-Test cron triggers locally via the `/__scheduled` endpoint:
+Queues don't process locally, so use the `?sync=true` routes to run the pipeline inline:
+
+```bash
+# Seed data
+curl http://localhost:8787/systems/refresh
+curl http://localhost:8787/ingest/init
+
+# Fetch 50 systems and build tiles (all inline, no queues needed)
+curl "http://localhost:8787/ingest/run?sync=true&limit=50"
+curl "http://localhost:8787/planner/run?sync=true"
+
+# Query nearest bikes
+curl "http://localhost:8787/nearest?lat=48.8566&lon=2.3522&k=5"
+```
+
+The `--test-scheduled` flag also exposes `/__scheduled` for testing cron triggers:
 
 ```bash
 curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"           # enqueue due systems
@@ -168,7 +182,7 @@ curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"        # run planner
 curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"           # catalog refresh
 ```
 
-Note: Queues don't process locally in `wrangler dev` — cron triggers will enqueue messages but they won't be consumed. Use the manual HTTP routes (`/planner/run`, etc.) to test pipeline logic directly.
+Note: Cron triggers enqueue to queues which don't process locally — the `?sync=true` routes are the practical way to test end-to-end.
 
 ---
 

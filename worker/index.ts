@@ -17,7 +17,8 @@
  *   GET /availability/:system_id       — refresh availability for a system
  *   GET /ingest/init                   — seed schedule entries from catalog
  *   GET /ingest/status                 — scheduling state summary
- *   GET /planner/run                   — manually trigger box planner
+ *   GET /ingest/run?sync=true&limit=N  — fetch due systems inline (local dev)
+ *   GET /planner/run?sync=true         — run planner + build tiles inline (local dev)
  *
  * Crons:
  *   * * * * *       — every minute: enqueue due systems for ingest
@@ -47,7 +48,7 @@ import {
 } from "../src/lib/kv-scheduling.js";
 import { handleIngestMessage, type IngestMessage } from "./ingest.js";
 import { runPlannerIfDirty, runPlanner, type TileBuildMessage } from "./planner.js";
-import { handleTileBuildMessage } from "./tile-builder.js";
+import { handleTileBuildMessage, buildSingleTile, rebuildBoxIndex } from "./tile-builder.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -340,9 +341,79 @@ async function handleIngestStatus(env: Env): Promise<Response> {
   });
 }
 
-async function handlePlannerRun(env: Env): Promise<Response> {
+async function handlePlannerRun(env: Env, url: URL): Promise<Response> {
+  const sync = url.searchParams.get("sync") === "true";
+
   const result = await runPlanner(env);
-  return json({ ok: true, ...result });
+
+  if (sync && result.changed.length > 0) {
+    // Build tiles inline instead of relying on queue consumers
+    let tilesBuilt = 0;
+    for (const box of result.changed) {
+      await buildSingleTile(box.boxId, box.system_ids, env);
+      tilesBuilt++;
+    }
+    await rebuildBoxIndex(env);
+
+    return json({
+      ok: true,
+      total_boxes: result.total_boxes,
+      changed_boxes: result.changed_boxes,
+      total_systems: result.total_systems,
+      sync: true,
+      tiles_built: tilesBuilt,
+    });
+  }
+
+  return json({
+    ok: true,
+    total_boxes: result.total_boxes,
+    changed_boxes: result.changed_boxes,
+    total_systems: result.total_systems,
+  });
+}
+
+async function handleIngestRun(env: Env, url: URL): Promise<Response> {
+  const limit = parseInt(url.searchParams.get("limit") ?? "10", 10);
+
+  const catalog = await loadCatalog(env.GBFS_KV);
+  if (!catalog) {
+    return jsonError("No systems catalog. Call /systems/refresh first.", 400);
+  }
+
+  const kv = env.GBFS_KV as unknown as KVStore;
+  const now = new Date();
+  const due = await listDueSystems(kv, now);
+  const batch = due.slice(0, limit);
+
+  let fetched = 0;
+  let failed = 0;
+
+  for (const entry of batch) {
+    const system = findSystem(catalog, entry.system_id);
+    if (!system) continue;
+
+    const msg: IngestMessage = {
+      system_id: entry.system_id,
+      auto_discovery_url: system.auto_discovery_url,
+      system,
+    };
+
+    try {
+      await handleIngestMessage(msg, env);
+      fetched++;
+    } catch {
+      failed++;
+    }
+  }
+
+  return json({
+    ok: true,
+    due_systems: due.length,
+    fetched,
+    failed,
+    limit,
+  });
 }
 
 // ── Cron: enqueue due systems ────────────────────────────────────────
@@ -381,6 +452,7 @@ function matchRoute(
   if (pathname === "/nearest") return { handler: "getNearest" };
   if (pathname === "/ingest/init") return { handler: "ingestInit" };
   if (pathname === "/ingest/status") return { handler: "ingestStatus" };
+  if (pathname === "/ingest/run") return { handler: "ingestRun" };
   if (pathname === "/planner/run") return { handler: "plannerRun" };
 
   const stationMatch = pathname.match(/^\/station\/([^/]+)$/);
@@ -437,7 +509,8 @@ export default {
             "GET /nearest?lat=&lon=&k=",
             "GET /ingest/init",
             "GET /ingest/status",
-            "GET /planner/run",
+            "GET /ingest/run?sync=true&limit=N",
+            "GET /planner/run?sync=true",
           ],
         });
       case "getSystems":
@@ -454,8 +527,10 @@ export default {
         return handleIngestInit(env);
       case "ingestStatus":
         return handleIngestStatus(env);
+      case "ingestRun":
+        return handleIngestRun(env, url);
       case "plannerRun":
-        return handlePlannerRun(env);
+        return handlePlannerRun(env, url);
       default:
         return jsonError("Not found", 404);
     }

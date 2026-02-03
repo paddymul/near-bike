@@ -338,20 +338,32 @@ The metadata-based box assignment (`assignBoxesFromMeta`) runs the same split/me
 pnpm exec wrangler dev --port 8787 --test-scheduled
 ```
 
-The `--test-scheduled` flag exposes a `/__scheduled` endpoint for testing cron triggers locally:
+Queues don't process locally, so use the `?sync=true` routes to run the pipeline inline:
 
 ```bash
-# Trigger the every-minute cron (enqueue due systems)
-curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"
+# Seed the catalog and scheduling state
+curl http://localhost:8787/systems/refresh
+curl http://localhost:8787/ingest/init
 
-# Trigger the planner cron (every 10 min)
-curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"
+# Fetch 50 systems inline (no queue needed)
+curl "http://localhost:8787/ingest/run?sync=true&limit=50"
 
-# Trigger the daily catalog refresh
-curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"
+# Run planner + build tiles inline
+curl "http://localhost:8787/planner/run?sync=true"
+
+# Now queries work
+curl "http://localhost:8787/nearest?lat=40.710052&lon=-74.018830&k=5"
 ```
 
-Note: Queues don't process locally in `wrangler dev` — cron triggers will enqueue messages but they won't be consumed. Use the manual HTTP routes (`/planner/run`, `/ingest/init`) to test pipeline logic directly.
+The `--test-scheduled` flag also exposes a `/__scheduled` endpoint for testing cron triggers:
+
+```bash
+curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"           # enqueue due systems
+curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"        # run planner
+curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"           # catalog refresh
+```
+
+Note: Cron triggers enqueue to queues which don't process locally — the `?sync=true` routes above are the practical way to test the pipeline end-to-end.
 
 ### Routes
 
@@ -366,7 +378,8 @@ Note: Queues don't process locally in `wrangler dev` — cron triggers will enqu
 | `GET /availability/:system_id` | Refresh just availability using cached discovery |
 | `GET /ingest/init` | Seed scheduling state for all systems in KV |
 | `GET /ingest/status` | Show ingest scheduling summary |
-| `GET /planner/run` | Manually trigger box assignment planner |
+| `GET /ingest/run?sync=true&limit=N` | Fetch N due systems inline (local dev) |
+| `GET /planner/run?sync=true` | Run planner + build tiles inline (local dev) |
 | `GET /api` | List available API routes |
 
 ### Example
@@ -376,11 +389,9 @@ Note: Queues don't process locally in `wrangler dev` — cron triggers will enqu
 curl http://localhost:8787/systems/refresh
 curl http://localhost:8787/ingest/init
 
-# Fetch Dublin stations (caches in KV)
-curl http://localhost:8787/station/dublin
-
-# Refresh just availability (fast — skips discovery)
-curl http://localhost:8787/availability/dublin
+# Fetch systems and build tiles (local dev)
+curl "http://localhost:8787/ingest/run?sync=true&limit=100"
+curl "http://localhost:8787/planner/run?sync=true"
 
 # Query nearest bikes (JSON)
 curl "http://localhost:8787/nearest?lat=53.3498&lon=-6.2603&k=5"
@@ -388,8 +399,9 @@ curl "http://localhost:8787/nearest?lat=53.3498&lon=-6.2603&k=5"
 # Or open the HTML UI in a browser
 open "http://localhost:8787/nearby?lat=53.3498&lon=-6.2603"
 
-# Manually trigger the planner
-curl http://localhost:8787/planner/run
+# Fetch a single system directly (caches in KV)
+curl http://localhost:8787/station/dublin
+curl http://localhost:8787/availability/dublin
 ```
 
 ### Deploy

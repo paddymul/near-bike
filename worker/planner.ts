@@ -61,6 +61,7 @@ export async function runPlanner(env: PlannerEnv): Promise<{
   total_boxes: number;
   changed_boxes: number;
   total_systems: number;
+  changed: MetaBoxAssignment[];
 }> {
   const kv = env.GBFS_KV as unknown as KVStore;
 
@@ -76,7 +77,7 @@ export async function runPlanner(env: PlannerEnv): Promise<{
   }
 
   if (metas.length === 0) {
-    return { total_boxes: 0, changed_boxes: 0, total_systems: 0 };
+    return { total_boxes: 0, changed_boxes: 0, total_systems: 0, changed: [] };
   }
 
   // Step 2: Run box assignment
@@ -116,6 +117,7 @@ export async function runPlanner(env: PlannerEnv): Promise<{
     total_boxes: newPlan.length,
     changed_boxes: changedBoxes.length,
     total_systems: metas.length,
+    changed: changedBoxes,
   };
 }
 
