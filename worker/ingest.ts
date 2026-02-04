@@ -44,7 +44,7 @@ export interface IngestEnv {
 // ── KV key conventions ───────────────────────────────────────────────
 
 const kvStationKey = (id: string) => `station:${id}`;
-const kvMetaKey = (id: string) => `meta:${id}`;
+const META_ALL = "meta:all";
 const PLAN_DIRTY = "plan:dirty";
 
 // ── Content hashing (Workers-compatible, no node:crypto) ─────────────
@@ -108,10 +108,13 @@ export async function handleIngestMessage(
       { expirationTtl: 86400 },
     );
 
-    // Compute and store system metadata for box assignment
+    // Compute and store system metadata for box assignment (read-modify-write meta:all)
     const meta = computeSystemMeta(stationData);
     if (meta) {
-      await env.GBFS_KV.put(kvMetaKey(systemId), JSON.stringify(meta));
+      const metaRaw = await env.GBFS_KV.get(META_ALL);
+      const metaMap: Record<string, typeof meta> = metaRaw ? JSON.parse(metaRaw) : {};
+      metaMap[systemId] = meta;
+      await env.GBFS_KV.put(META_ALL, JSON.stringify(metaMap));
     }
 
     // Content-hash change detection on station_information

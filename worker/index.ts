@@ -67,30 +67,7 @@ import type {
 const KV_SYSTEMS_CATALOG = "systems:catalog";
 const KV_BOX_INDEX = "tile:box-index";
 const kvStationKey = (id: string) => `station:${id}`;
-const kvMetaKey = (id: string) => `meta:${id}`;
 const kvTileKey = (key: string) => `tile:${key}`;
-
-// ── KV helpers ──────────────────────────────────────────────────────
-
-/**
- * List all keys with a given prefix, paginating through the full result.
- * KVNamespace.list() returns up to 1000 keys per call.
- */
-async function listAllKeys(
-  kv: KVNamespace,
-  prefix: string,
-): Promise<string[]> {
-  const keys: string[] = [];
-  let cursor: string | undefined;
-  do {
-    const result = await kv.list({ prefix, cursor });
-    for (const key of result.keys) {
-      keys.push(key.name);
-    }
-    cursor = result.list_complete ? undefined : result.cursor;
-  } while (cursor);
-  return keys;
-}
 
 // ── Env bindings ────────────────────────────────────────────────────
 
@@ -558,23 +535,11 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     Object.entries(allSchedules),
   );
 
-  // Load meta entries for counts + centroid using KV list (avoids 1000-subrequest limit)
-  const metaKeys = await listAllKeys(env.GBFS_KV, "meta:");
-  const metaMap = new Map<string, SystemMeta>();
-  const META_BATCH = 50;
-  for (let i = 0; i < metaKeys.length; i += META_BATCH) {
-    const batch = metaKeys.slice(i, i + META_BATCH);
-    const results = await Promise.all(
-      batch.map((key) => env.GBFS_KV.get(key)),
-    );
-    for (let j = 0; j < batch.length; j++) {
-      if (results[j]) {
-        // Extract system_id from key "meta:{system_id}"
-        const id = batch[j].slice(5);
-        metaMap.set(id, JSON.parse(results[j]!) as SystemMeta);
-      }
-    }
-  }
+  // Load all meta entries from single KV key (1 read)
+  const metaRaw = await env.GBFS_KV.get("meta:all");
+  const metaMap = new Map<string, SystemMeta>(
+    metaRaw ? Object.entries(JSON.parse(metaRaw) as Record<string, SystemMeta>) : [],
+  );
 
   // Use the union of catalog + schedule IDs to cover everything
   const allIds = new Set([...catalogMap.keys(), ...systemIds]);
@@ -662,6 +627,53 @@ async function handlePlannerRun(env: Env, url: URL): Promise<Response> {
     total_boxes: result.total_boxes,
     changed_boxes: result.changed_boxes,
     total_systems: result.total_systems,
+  });
+}
+
+/**
+ * One-time migration: consolidate individual meta:{id} keys into meta:all.
+ * Uses KV.list() (1 subrequest per page of 1000) + batch reads.
+ * Safe to re-run — merges into existing meta:all.
+ */
+async function handleMigrateMeta(env: Env): Promise<Response> {
+  const kv = env.GBFS_KV;
+
+  // Load existing meta:all (if any)
+  const existingRaw = await kv.get("meta:all");
+  const metaMap: Record<string, unknown> = existingRaw ? JSON.parse(existingRaw) : {};
+
+  // List individual meta: keys (excluding meta:all)
+  let migrated = 0;
+  let cursor: string | undefined;
+  do {
+    const result = await kv.list({ prefix: "meta:", cursor });
+    const keys = result.keys
+      .map((k) => k.name)
+      .filter((name) => name !== "meta:all");
+
+    // Read values in batches of 50
+    for (let i = 0; i < keys.length; i += 50) {
+      const batch = keys.slice(i, i + 50);
+      const values = await Promise.all(batch.map((k) => kv.get(k)));
+      for (let j = 0; j < batch.length; j++) {
+        if (values[j]) {
+          const systemId = batch[j].slice(5); // strip "meta:" prefix
+          metaMap[systemId] = JSON.parse(values[j]!);
+          migrated++;
+        }
+      }
+    }
+
+    cursor = result.list_complete ? undefined : result.cursor;
+  } while (cursor);
+
+  // Write consolidated meta:all
+  await kv.put("meta:all", JSON.stringify(metaMap));
+
+  return json({
+    ok: true,
+    migrated,
+    total_in_meta_all: Object.keys(metaMap).length,
   });
 }
 
@@ -771,6 +783,7 @@ function matchRoute(
   if (pathname === "/ingest/status") return { handler: "ingestStatus" };
   if (pathname === "/ingest/run") return { handler: "ingestRun" };
   if (pathname === "/planner/run") return { handler: "plannerRun" };
+  if (pathname === "/migrate/meta") return { handler: "migrateMeta" };
 
   const stationMatch = pathname.match(/^\/station\/([^/]+)$/);
   if (stationMatch) return { handler: "getStation", param: stationMatch[1] };
@@ -851,6 +864,8 @@ export default {
         return handleIngestRun(env, url);
       case "plannerRun":
         return handlePlannerRun(env, url);
+      case "migrateMeta":
+        return handleMigrateMeta(env);
       default:
         return jsonError("Not found", 404);
     }

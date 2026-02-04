@@ -28,30 +28,9 @@ export interface TileBuildMessage {
 
 // ── KV keys ──────────────────────────────────────────────────────────
 
+const META_ALL = "meta:all";
 const PLAN_DIRTY = "plan:dirty";
 const PLAN_BOXES = "plan:boxes";
-
-// ── KV helpers ──────────────────────────────────────────────────────
-
-/**
- * List all keys with a given prefix, paginating through the full result.
- * KVNamespace.list() returns up to 1000 keys per call.
- */
-async function listAllKeys(
-  kv: KVNamespace,
-  prefix: string,
-): Promise<string[]> {
-  const keys: string[] = [];
-  let cursor: string | undefined;
-  do {
-    const result = await kv.list({ prefix, cursor });
-    for (const key of result.keys) {
-      keys.push(key.name);
-    }
-    cursor = result.list_complete ? undefined : result.cursor;
-  } while (cursor);
-  return keys;
-}
 
 // ── Planner ──────────────────────────────────────────────────────────
 
@@ -82,21 +61,10 @@ export async function runPlanner(env: PlannerEnv): Promise<{
   total_systems: number;
   changed: MetaBoxAssignment[];
 }> {
-  // Step 1: Load all system metadata using KV list (avoids 1000-subrequest limit)
-  const metaKeys = await listAllKeys(env.GBFS_KV, "meta:");
-  const metas: SystemMeta[] = [];
-
-  // Read meta values in parallel batches
-  const BATCH = 50;
-  for (let i = 0; i < metaKeys.length; i += BATCH) {
-    const batch = metaKeys.slice(i, i + BATCH);
-    const results = await Promise.all(
-      batch.map((key) => env.GBFS_KV.get(key)),
-    );
-    for (const raw of results) {
-      if (raw) metas.push(JSON.parse(raw) as SystemMeta);
-    }
-  }
+  // Step 1: Load all system metadata from single KV key (1 read)
+  const metaRaw = await env.GBFS_KV.get(META_ALL);
+  const metaMap: Record<string, SystemMeta> = metaRaw ? JSON.parse(metaRaw) : {};
+  const metas = Object.values(metaMap);
 
   if (metas.length === 0) {
     return { total_boxes: 0, changed_boxes: 0, total_systems: 0, changed: [] };
