@@ -13,8 +13,6 @@ import {
   type SystemMeta,
   type MetaBoxAssignment,
 } from "../src/lib/box-assign-meta.js";
-import { getScheduleIndex } from "../src/lib/kv-scheduling.js";
-import type { KVStore } from "../src/lib/kv-scheduling.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -32,7 +30,28 @@ export interface TileBuildMessage {
 
 const PLAN_DIRTY = "plan:dirty";
 const PLAN_BOXES = "plan:boxes";
-const kvMetaKey = (id: string) => `meta:${id}`;
+
+// ── KV helpers ──────────────────────────────────────────────────────
+
+/**
+ * List all keys with a given prefix, paginating through the full result.
+ * KVNamespace.list() returns up to 1000 keys per call.
+ */
+async function listAllKeys(
+  kv: KVNamespace,
+  prefix: string,
+): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await kv.list({ prefix, cursor });
+    for (const key of result.keys) {
+      keys.push(key.name);
+    }
+    cursor = result.list_complete ? undefined : result.cursor;
+  } while (cursor);
+  return keys;
+}
 
 // ── Planner ──────────────────────────────────────────────────────────
 
@@ -63,16 +82,19 @@ export async function runPlanner(env: PlannerEnv): Promise<{
   total_systems: number;
   changed: MetaBoxAssignment[];
 }> {
-  const kv = env.GBFS_KV as unknown as KVStore;
-
-  // Step 1: Load all system metadata
-  const systemIds = await getScheduleIndex(kv);
+  // Step 1: Load all system metadata using KV list (avoids 1000-subrequest limit)
+  const metaKeys = await listAllKeys(env.GBFS_KV, "meta:");
   const metas: SystemMeta[] = [];
 
-  for (const id of systemIds) {
-    const raw = await env.GBFS_KV.get(kvMetaKey(id));
-    if (raw) {
-      metas.push(JSON.parse(raw) as SystemMeta);
+  // Read meta values in parallel batches
+  const BATCH = 50;
+  for (let i = 0; i < metaKeys.length; i += BATCH) {
+    const batch = metaKeys.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map((key) => env.GBFS_KV.get(key)),
+    );
+    for (const raw of results) {
+      if (raw) metas.push(JSON.parse(raw) as SystemMeta);
     }
   }
 

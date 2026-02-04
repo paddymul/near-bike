@@ -70,6 +70,28 @@ const kvStationKey = (id: string) => `station:${id}`;
 const kvMetaKey = (id: string) => `meta:${id}`;
 const kvTileKey = (key: string) => `tile:${key}`;
 
+// ── KV helpers ──────────────────────────────────────────────────────
+
+/**
+ * List all keys with a given prefix, paginating through the full result.
+ * KVNamespace.list() returns up to 1000 keys per call.
+ */
+async function listAllKeys(
+  kv: KVNamespace,
+  prefix: string,
+): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await kv.list({ prefix, cursor });
+    for (const key of result.keys) {
+      keys.push(key.name);
+    }
+    cursor = result.list_complete ? undefined : result.cursor;
+  } while (cursor);
+  return keys;
+}
+
 // ── Env bindings ────────────────────────────────────────────────────
 
 export interface Env {
@@ -536,15 +558,21 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     Object.entries(allSchedules),
   );
 
-  // Load meta entries for counts + centroid
-  // Note: meta entries are separate KV keys (one per system that has been ingested).
-  // This is fine — only systems with station data have meta, which is a small subset
-  // during early ingestion and grows gradually.
+  // Load meta entries for counts + centroid using KV list (avoids 1000-subrequest limit)
+  const metaKeys = await listAllKeys(env.GBFS_KV, "meta:");
   const metaMap = new Map<string, SystemMeta>();
-  for (const id of systemIds) {
-    const raw = await env.GBFS_KV.get(kvMetaKey(id));
-    if (raw) {
-      metaMap.set(id, JSON.parse(raw) as SystemMeta);
+  const META_BATCH = 50;
+  for (let i = 0; i < metaKeys.length; i += META_BATCH) {
+    const batch = metaKeys.slice(i, i + META_BATCH);
+    const results = await Promise.all(
+      batch.map((key) => env.GBFS_KV.get(key)),
+    );
+    for (let j = 0; j < batch.length; j++) {
+      if (results[j]) {
+        // Extract system_id from key "meta:{system_id}"
+        const id = batch[j].slice(5);
+        metaMap.set(id, JSON.parse(results[j]!) as SystemMeta);
+      }
     }
   }
 
