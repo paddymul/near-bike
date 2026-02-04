@@ -200,12 +200,21 @@ export async function initializeSchedules(
   const systemIds = catalog.systems.map((s) => s.system_id);
   let created = 0;
 
-  for (const system of catalog.systems) {
-    const existing = await getScheduleEntry(kv, system.system_id);
-    if (!existing) {
-      await putScheduleEntry(kv, defaultScheduleEntry(system));
-      created++;
-    }
+  // Process in parallel batches to avoid sequential KV round-trip stalls.
+  const BATCH = 50;
+  for (let i = 0; i < catalog.systems.length; i += BATCH) {
+    const batch = catalog.systems.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map(async (system) => {
+        const existing = await getScheduleEntry(kv, system.system_id);
+        if (!existing) {
+          await putScheduleEntry(kv, defaultScheduleEntry(system));
+          return 1;
+        }
+        return 0;
+      }),
+    );
+    created += results.reduce((sum, n) => sum + n, 0);
   }
 
   await putScheduleIndex(kv, systemIds);

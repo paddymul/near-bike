@@ -6,15 +6,22 @@ compatibility_flags = ["nodejs_compat"]
 # KV namespace for caching station data, tiles, and scheduling state
 [[kv_namespaces]]
 binding = "GBFS_KV"
-id = "placeholder-production-id"
-preview_id = "placeholder-preview-id"
+preview_id = "8b1993dc82aa47028f9f0cfbc7543fcb"
+id = "91c4c8e001fe4feebf227756264e5228"
+
+# binding = "GBFS_KV"
+# id = "placeholder-production-id"
+# preview_id = "placeholder-preview-id"
 
 # ── Queues ────────────────────────────────────────────────────────────
 
 # Ingest queue: per-system GBFS fetch jobs (enqueued by cron)
 [[queues.producers]]
-binding = "INGEST_QUEUE"
 queue = "closest-bike-ingest"
+binding = "closest_bike_ingest"
+
+# binding = "INGEST_QUEUE"
+# queue = "closest-bike-ingest"
 
 [[queues.consumers]]
 queue = "closest-bike-ingest"
@@ -24,8 +31,10 @@ dead_letter_queue = "closest-bike-dlq"
 
 # Tile build queue: per-box tile build jobs (enqueued by planner)
 [[queues.producers]]
-binding = "TILE_QUEUE"
 queue = "closest-bike-tiles"
+binding = "closest_bike_tiles"
+# binding = "TILE_QUEUE"
+# queue = "closest-bike-tiles"
 
 [[queues.consumers]]
 queue = "closest-bike-tiles"

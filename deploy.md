@@ -12,8 +12,32 @@ Everything runs on Cloudflare Workers — ingest, tile building, and serving. No
 
 - [Node.js](https://nodejs.org/) (v20+)
 - [pnpm](https://pnpm.io/)
-- A [Cloudflare account](https://dash.cloudflare.com/sign-up) (Workers paid plan for Queues + cron)
-- `wrangler` CLI (installed as a dev dependency: `pnpm exec wrangler`)
+
+### 0. Set up Cloudflare
+
+1. **Create a Cloudflare account** at [dash.cloudflare.com/sign-up](https://dash.cloudflare.com/sign-up) if you don't have one.
+
+2. **Enable the Workers Paid plan** — required for Queues and cron triggers. Go to **Workers & Pages** in the dashboard sidebar, then **Plans** to upgrade.
+
+3. **Install project dependencies** (this includes `wrangler` as a dev dependency):
+
+   ```bash
+   pnpm install
+   ```
+
+4. **Log in to Cloudflare from the CLI**:
+
+   ```bash
+   pnpm exec wrangler login
+   ```
+
+   This opens a browser window for authentication. Once you approve, wrangler stores the credentials locally.
+
+5. **Verify it worked**:
+
+   ```bash
+   pnpm exec wrangler whoami
+   ```
 
 ### 1. Create KV namespace and Queues
 
@@ -194,8 +218,7 @@ Run the ingest pipeline and tile building locally (or on a VPS/CI), then upload 
 
 - [Node.js](https://nodejs.org/) (v20+)
 - [pnpm](https://pnpm.io/)
-- A [Cloudflare account](https://dash.cloudflare.com/sign-up) with Workers and KV enabled
-- `wrangler` CLI (installed as a dev dependency: `pnpm exec wrangler`)
+- Cloudflare account and wrangler CLI — complete **Mode A, Step 0** above if you haven't already
 
 ### 1. Create the KV namespace
 
