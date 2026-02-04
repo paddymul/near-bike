@@ -184,10 +184,36 @@ export function nearbyPageHtml(
 <body>
   <main>
     <h1>Nearby Bikes</h1>
-    <p>${results.length} results near ${lat.toFixed(4)}, ${lon.toFixed(4)}</p>
+    <p>
+      ${results.length} results near ${lat.toFixed(4)}, ${lon.toFixed(4)}
+      <button id="refresh" style="margin-left:0.5rem" onclick="refresh()">&#x21bb; Refresh</button>
+    </p>
     ${body}
     <p style="margin-top:1rem"><a href="/">&larr; Back</a></p>
   </main>
+  <script>
+    function refresh() {
+      var btn = document.getElementById('refresh');
+      btn.disabled = true;
+      btn.textContent = 'Locating\u2026';
+      if (!navigator.geolocation) {
+        btn.textContent = 'No geolocation';
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        function(pos) {
+          var lat = pos.coords.latitude.toFixed(6);
+          var lon = pos.coords.longitude.toFixed(6);
+          window.location.href = '/nearby?lat=' + lat + '&lon=' + lon;
+        },
+        function() {
+          btn.textContent = 'Location denied';
+          btn.disabled = false;
+        },
+        { enableHighAccuracy: false, timeout: 10000 }
+      );
+    }
+  </script>
 </body>
 </html>`;
 }
