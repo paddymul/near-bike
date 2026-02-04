@@ -47,8 +47,7 @@ import {
 import {
   listDueSystems,
   initializeSchedules,
-  getScheduleIndex,
-  getScheduleEntry,
+  getAllSchedules,
   type KVStore,
   type ScheduleEntry,
 } from "../src/lib/kv-scheduling.js";
@@ -372,14 +371,10 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
   );
   const wantsHtml = wantsHtmlResponse(url, request);
 
-  // Load all schedule entries
+  // Load all schedule entries (single KV read)
   const kv = env.GBFS_KV as unknown as KVStore;
-  const systemIds = await getScheduleIndex(kv);
-  const entries: ScheduleEntry[] = [];
-  for (const id of systemIds) {
-    const entry = await getScheduleEntry(kv, id);
-    if (entry) entries.push(entry);
-  }
+  const scheduleMap = await getAllSchedules(kv);
+  const entries: ScheduleEntry[] = Object.values(scheduleMap);
 
   // Load plan, dirty flag, tile list in parallel
   const [planRaw, dirtyFlag, tileList] = await Promise.all([
@@ -533,16 +528,18 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     catalogMap.set(sys.system_id, sys);
   }
 
-  // Load schedule entries
+  // Load schedule entries (single KV read)
   const kv = env.GBFS_KV as unknown as KVStore;
-  const systemIds = await getScheduleIndex(kv);
-  const scheduleMap = new Map<string, ScheduleEntry>();
-  for (const id of systemIds) {
-    const entry = await getScheduleEntry(kv, id);
-    if (entry) scheduleMap.set(id, entry);
-  }
+  const allSchedules = await getAllSchedules(kv);
+  const systemIds = Object.keys(allSchedules);
+  const scheduleMap = new Map<string, ScheduleEntry>(
+    Object.entries(allSchedules),
+  );
 
   // Load meta entries for counts + centroid
+  // Note: meta entries are separate KV keys (one per system that has been ingested).
+  // This is fine — only systems with station data have meta, which is a small subset
+  // during early ingestion and grows gradually.
   const metaMap = new Map<string, SystemMeta>();
   for (const id of systemIds) {
     const raw = await env.GBFS_KV.get(kvMetaKey(id));

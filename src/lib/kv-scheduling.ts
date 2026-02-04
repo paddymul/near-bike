@@ -1,10 +1,9 @@
 /**
  * KV-based scheduling state for Cloudflare Workers ingest.
  *
- * Replaces the SQLite system_config table with KV entries.
- * Each system's scheduling state is stored as a JSON value at
- * `schedule:{system_id}`. A `schedule:index` key stores the list
- * of all managed system IDs for enumeration.
+ * All schedule entries are stored in a single KV value at `schedule:all`
+ * as a JSON object keyed by system_id. This keeps every operation within
+ * Cloudflare Workers' 1 000-subrequest limit regardless of catalog size.
  *
  * Reuses the pure scheduling functions from ingest-scheduler.ts
  * (getInterval, isDue, getBackoffMs) without modification.
@@ -34,6 +33,9 @@ export interface ScheduleEntry extends IntervalConfig {
   last_content_hash: string | null;
 }
 
+/** All schedule entries, keyed by system_id. */
+export type ScheduleMap = Record<string, ScheduleEntry>;
+
 /** Minimal KV interface — works with both real KVNamespace and mocks. */
 export interface KVStore {
   get(key: string): Promise<string | null>;
@@ -43,9 +45,10 @@ export interface KVStore {
 
 // ── KV key conventions ───────────────────────────────────────────────
 
-const SCHEDULE_PREFIX = "schedule:";
-const SCHEDULE_INDEX = "schedule:index";
+const SCHEDULE_KEY = "schedule:all";
 
+// Keep the old key helpers exported for backward compat / tests
+const SCHEDULE_PREFIX = "schedule:";
 export function scheduleKey(systemId: string): string {
   return `${SCHEDULE_PREFIX}${systemId}`;
 }
@@ -68,39 +71,56 @@ function defaultScheduleEntry(system: GbfsSystem): ScheduleEntry {
   };
 }
 
-// ── Read / write helpers ─────────────────────────────────────────────
+// ── Bulk read / write ────────────────────────────────────────────────
+
+/** Load the full schedule map from KV (single read). */
+export async function getAllSchedules(kv: KVStore): Promise<ScheduleMap> {
+  const raw = await kv.get(SCHEDULE_KEY);
+  if (!raw) return {};
+  return JSON.parse(raw) as ScheduleMap;
+}
+
+/** Persist the full schedule map to KV (single write). */
+export async function putAllSchedules(
+  kv: KVStore,
+  map: ScheduleMap,
+): Promise<void> {
+  await kv.put(SCHEDULE_KEY, JSON.stringify(map));
+}
+
+// ── Per-entry helpers (operate on in-memory map) ─────────────────────
 
 /** Read one system's scheduling state from KV. */
 export async function getScheduleEntry(
   kv: KVStore,
   systemId: string,
 ): Promise<ScheduleEntry | null> {
-  const raw = await kv.get(scheduleKey(systemId));
-  if (!raw) return null;
-  return JSON.parse(raw) as ScheduleEntry;
+  const map = await getAllSchedules(kv);
+  return map[systemId] ?? null;
 }
 
-/** Write one system's scheduling state to KV. */
+/** Write one system's scheduling state to KV (read-modify-write). */
 export async function putScheduleEntry(
   kv: KVStore,
   entry: ScheduleEntry,
 ): Promise<void> {
-  await kv.put(scheduleKey(entry.system_id), JSON.stringify(entry));
+  const map = await getAllSchedules(kv);
+  map[entry.system_id] = entry;
+  await putAllSchedules(kv, map);
 }
 
 /** Read the schedule index (list of all managed system IDs). */
 export async function getScheduleIndex(kv: KVStore): Promise<string[]> {
-  const raw = await kv.get(SCHEDULE_INDEX);
-  if (!raw) return [];
-  return JSON.parse(raw) as string[];
+  const map = await getAllSchedules(kv);
+  return Object.keys(map);
 }
 
-/** Write the schedule index. */
+/** Write the schedule index — no-op, kept for API compat. */
 export async function putScheduleIndex(
-  kv: KVStore,
-  systemIds: string[],
+  _kv: KVStore,
+  _systemIds: string[],
 ): Promise<void> {
-  await kv.put(SCHEDULE_INDEX, JSON.stringify(systemIds));
+  // Index is implicit in the schedule map keys — nothing to do.
 }
 
 // ── Scheduling decisions ─────────────────────────────────────────────
@@ -123,24 +143,14 @@ export function isSystemDue(entry: ScheduleEntry, now: Date): boolean {
 /**
  * Read all schedule entries and return those that are due for fetching.
  *
- * Reads the schedule index, then batch-reads all entries.
- * Filters by isSystemDue().
+ * Single KV read, then in-memory filter.
  */
 export async function listDueSystems(
   kv: KVStore,
   now: Date,
 ): Promise<ScheduleEntry[]> {
-  const systemIds = await getScheduleIndex(kv);
-  if (systemIds.length === 0) return [];
-
-  const entries: ScheduleEntry[] = [];
-  // Read all entries (KV reads are fast, ~1-2ms each)
-  for (const id of systemIds) {
-    const entry = await getScheduleEntry(kv, id);
-    if (entry && isSystemDue(entry, now)) {
-      entries.push(entry);
-    }
-  }
+  const map = await getAllSchedules(kv);
+  const entries = Object.values(map).filter((entry) => isSystemDue(entry, now));
 
   // Sort by priority (lower = higher priority)
   entries.sort((a, b) => a.priority - b.priority);
@@ -156,7 +166,8 @@ export async function recordSuccess(
   now: string,
   contentHash?: string,
 ): Promise<void> {
-  const entry = await getScheduleEntry(kv, systemId);
+  const map = await getAllSchedules(kv);
+  const entry = map[systemId];
   if (!entry) return;
 
   entry.last_success_at = now;
@@ -165,7 +176,7 @@ export async function recordSuccess(
     entry.last_content_hash = contentHash;
   }
 
-  await putScheduleEntry(kv, entry);
+  await putAllSchedules(kv, map);
 }
 
 /** Record a failed fetch for a system. */
@@ -174,13 +185,14 @@ export async function recordFailure(
   systemId: string,
   now: string,
 ): Promise<void> {
-  const entry = await getScheduleEntry(kv, systemId);
+  const map = await getAllSchedules(kv);
+  const entry = map[systemId];
   if (!entry) return;
 
   entry.last_failure_at = now;
   entry.consecutive_fails += 1;
 
-  await putScheduleEntry(kv, entry);
+  await putAllSchedules(kv, map);
 }
 
 // ── Initialization ───────────────────────────────────────────────────
@@ -188,8 +200,8 @@ export async function recordFailure(
 /**
  * Initialize schedule entries for all systems in the catalog.
  *
- * Creates a ScheduleEntry for each system that doesn't already have one.
- * Updates the schedule index with the full list of system IDs.
+ * Loads the full schedule map (1 KV read), adds missing systems,
+ * then writes back (1 KV write). Stays well within subrequest limits.
  *
  * @returns Number of newly created entries.
  */
@@ -197,26 +209,16 @@ export async function initializeSchedules(
   kv: KVStore,
   catalog: SystemsCatalog,
 ): Promise<number> {
-  const systemIds = catalog.systems.map((s) => s.system_id);
+  const map = await getAllSchedules(kv);
   let created = 0;
 
-  // Process in parallel batches to avoid sequential KV round-trip stalls.
-  const BATCH = 50;
-  for (let i = 0; i < catalog.systems.length; i += BATCH) {
-    const batch = catalog.systems.slice(i, i + BATCH);
-    const results = await Promise.all(
-      batch.map(async (system) => {
-        const existing = await getScheduleEntry(kv, system.system_id);
-        if (!existing) {
-          await putScheduleEntry(kv, defaultScheduleEntry(system));
-          return 1;
-        }
-        return 0;
-      }),
-    );
-    created += results.reduce((sum, n) => sum + n, 0);
+  for (const system of catalog.systems) {
+    if (!map[system.system_id]) {
+      map[system.system_id] = defaultScheduleEntry(system);
+      created++;
+    }
   }
 
-  await putScheduleIndex(kv, systemIds);
+  await putAllSchedules(kv, map);
   return created;
 }

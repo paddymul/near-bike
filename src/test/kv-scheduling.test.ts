@@ -82,11 +82,14 @@ describe("kv-scheduling", () => {
       expect(await getScheduleEntry(kv, "nonexistent")).toBeNull();
     });
 
-    it("round-trips the schedule index", async () => {
-      const ids = ["paris", "berlin", "tokyo"];
-      await putScheduleIndex(kv, ids);
+    it("derives schedule index from stored entries", async () => {
+      // Index is now derived from the keys of the schedule map,
+      // so we need actual entries to get a non-empty index.
+      await putScheduleEntry(kv, makeEntry({ system_id: "paris" }));
+      await putScheduleEntry(kv, makeEntry({ system_id: "berlin" }));
+      await putScheduleEntry(kv, makeEntry({ system_id: "tokyo" }));
       const result = await getScheduleIndex(kv);
-      expect(result).toEqual(ids);
+      expect(result.sort()).toEqual(["berlin", "paris", "tokyo"]);
     });
 
     it("returns empty array for missing index", async () => {
