@@ -92,6 +92,9 @@ class MockQueue {
   async send(msg: unknown): Promise<void> {
     this.messages.push(msg);
   }
+  async sendBatch(msgs: Array<{ body: unknown }>): Promise<void> {
+    for (const m of msgs) this.messages.push(m.body);
+  }
 }
 
 function makeEnv(kv: MockKV): Env {

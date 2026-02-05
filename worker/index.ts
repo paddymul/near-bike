@@ -337,16 +337,23 @@ async function handleIngestInit(env: Env): Promise<Response> {
   // Run the planner (creates tile-meta, tile-cohorts, box-index)
   const result = await runPlanner(env);
 
-  // Enqueue all tiles for initial crawl
+  // Enqueue all tiles for initial crawl (batched to reduce subrequests)
   const cohortsRaw = await env.GBFS_KV.get(KV_TILE_COHORTS);
   let enqueued = 0;
   if (cohortsRaw) {
     const cohorts = JSON.parse(cohortsRaw) as TileCohortMap;
+    const allBoxIds: string[] = [];
     for (const boxIds of Object.values(cohorts)) {
-      for (const boxId of boxIds) {
-        await env.CRAWL_QUEUE.send({ boxId } satisfies TileCrawlMessage);
-        enqueued++;
-      }
+      allBoxIds.push(...boxIds);
+    }
+    // Use sendBatch to reduce subrequests (1 per batch instead of 1 per message)
+    const QUEUE_BATCH = 100;
+    for (let i = 0; i < allBoxIds.length; i += QUEUE_BATCH) {
+      const batch = allBoxIds.slice(i, i + QUEUE_BATCH);
+      await env.CRAWL_QUEUE.sendBatch(
+        batch.map((boxId) => ({ body: { boxId } satisfies TileCrawlMessage })),
+      );
+      enqueued += batch.length;
     }
   }
 
@@ -359,6 +366,33 @@ async function handleIngestInit(env: Env): Promise<Response> {
     total_boxes: result.total_boxes,
     tiles_written: result.tiles_written,
     enqueued,
+  });
+}
+
+async function handleKvClear(env: Env, url: URL): Promise<Response> {
+  // Delete keys in batches to stay under subrequest limit.
+  // Call multiple times until deleted=0.
+  const kv = env.GBFS_KV;
+  const prefix = url.searchParams.get("prefix") ?? "station:";
+  const MAX_DELETES = 400; // Stay well under 1000 subrequest limit
+  let deleted = 0;
+
+  const list = await kv.list({ prefix });
+  const toDelete = list.keys
+    .map((k) => k.name)
+    .filter((name) => name !== KV_BOX_INDEX)
+    .slice(0, MAX_DELETES);
+
+  for (const key of toDelete) {
+    await kv.delete(key);
+    deleted++;
+  }
+
+  return json({
+    ok: true,
+    deleted,
+    remaining: list.keys.length - deleted + (list.list_complete ? 0 : 1000),
+    hint: deleted > 0 ? "Call again to delete more" : "Done",
   });
 }
 
@@ -501,14 +535,19 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
   }
   const totalSystems = allSystemIds.size;
 
-  // Sample station data to get crawl status (read in batches)
-  const recentCrawls: IngestStatusData["recent_crawls"] = [];
-  const neverFetchedIds: string[] = [];
-  let fetchedCount = 0;
+  // Use kv.list() to count station keys (1 subrequest) instead of reading all
+  const stationList = await kv.list({ prefix: "station:" });
+  const crawledSystemIds = new Set(
+    stationList.keys.map((k) => k.name.replace("station:", "")),
+  );
+  const fetchedCount = crawledSystemIds.size;
+  const neverFetchedIds = [...allSystemIds].filter((id) => !crawledSystemIds.has(id));
 
-  const systemIds = [...allSystemIds];
-  for (let i = 0; i < systemIds.length; i += BATCH) {
-    const batch = systemIds.slice(i, i + BATCH);
+  // Sample a subset of station data for recent crawls display (limit to 100)
+  const recentCrawls: IngestStatusData["recent_crawls"] = [];
+  const sampleIds = [...crawledSystemIds].slice(0, 100);
+  for (let i = 0; i < sampleIds.length; i += BATCH) {
+    const batch = sampleIds.slice(i, i + BATCH);
     const results = await Promise.all(
       batch.map((id) => kv.get(kvStationKey(id))),
     );
@@ -517,7 +556,6 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
       const sysId = batch[j]!;
       if (raw) {
         const data = JSON.parse(raw) as SystemStationData;
-        fetchedCount++;
         recentCrawls.push({
           system_id: sysId,
           last_success_at: data.fetched_at,
@@ -526,8 +564,6 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
           consecutive_fails: 0,
           last_content_hash: null,
         });
-      } else {
-        neverFetchedIds.push(sysId);
       }
     }
   }
@@ -725,14 +761,14 @@ async function handleTilesStatus(env: Env, url: URL, request: Request): Promise<
     }
   }
 
-  // Collect all system IDs and read station data for ages
+  // Sample station data for ages (limit to 200 systems to stay under subrequest limit)
   const allSystemIds = new Set<string>();
   for (const meta of allTileMetas) {
     for (const sys of meta.systems) allSystemIds.add(sys.system_id);
   }
 
   const stationAges = new Map<string, string>(); // system_id → fetched_at
-  const systemIds = [...allSystemIds];
+  const systemIds = [...allSystemIds].slice(0, 200); // Sample to stay under limit
   for (let i = 0; i < systemIds.length; i += BATCH) {
     const batch = systemIds.slice(i, i + BATCH);
     const results = await Promise.all(
@@ -849,6 +885,7 @@ function matchRoute(
   if (pathname === "/ingest/status") return { handler: "ingestStatus" };
   if (pathname === "/ingest/run") return { handler: "ingestRun" };
   if (pathname === "/planner/run") return { handler: "plannerRun" };
+  if (pathname === "/kv/clear") return { handler: "kvClear" };
 
   const stationMatch = pathname.match(/^\/station\/([^/]+)$/);
   if (stationMatch) return { handler: "getStation", param: stationMatch[1] };
@@ -932,6 +969,8 @@ export default {
         return handleIngestRun(env, url);
       case "plannerRun":
         return handlePlannerRun(env, url);
+      case "kvClear":
+        return handleKvClear(env, url);
       default:
         return jsonError("Not found", 404);
     }

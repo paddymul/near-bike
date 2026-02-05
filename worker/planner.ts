@@ -169,7 +169,7 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
     // Cold start: skip geographic box assignment (all centroids are 0,0).
     // Instead, chunk systems into small tiles (~8 systems each) so the
     // queue consumer stays well under the 1,000 subrequest limit per tile.
-    const SYSTEMS_PER_TILE = 8;
+    const SYSTEMS_PER_TILE = 25;
     const chunks: GbfsSystem[][] = [];
     for (let i = 0; i < catalog.systems.length; i += SYSTEMS_PER_TILE) {
       chunks.push(catalog.systems.slice(i, i + SYSTEMS_PER_TILE));
