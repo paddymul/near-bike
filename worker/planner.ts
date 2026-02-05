@@ -97,11 +97,16 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   if (!isColdStart) {
     // List station keys to know which systems have data, avoiding
     // blind reads of all 1,200+ systems (which would exceed the
-    // 1,000 subrequest limit). kv.list() is a single subrequest.
-    const stationList = await kv.list({ prefix: "station:" });
-    const crawledIds = new Set(
-      stationList.keys.map((k) => k.name.replace("station:", "")),
-    );
+    // 1,000 subrequest limit). Paginate to get all keys.
+    const crawledIds = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const stationList = await kv.list({ prefix: "station:", cursor });
+      for (const key of stationList.keys) {
+        crawledIds.add(key.name.replace("station:", ""));
+      }
+      cursor = stationList.list_complete ? undefined : stationList.cursor;
+    } while (cursor);
 
     // Read only crawled systems' station data
     const crawledSystemIds = systemIds.filter((id) => crawledIds.has(id));

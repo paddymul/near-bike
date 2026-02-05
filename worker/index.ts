@@ -666,11 +666,16 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
   }
   const totalSystems = allSystemIds.size;
 
-  // Use kv.list() to count station keys (1 subrequest) instead of reading all
-  const stationList = await kv.list({ prefix: "station:" });
-  const crawledSystemIds = new Set(
-    stationList.keys.map((k) => k.name.replace("station:", "")),
-  );
+  // Use kv.list() to count station keys - paginate to get all
+  const crawledSystemIds = new Set<string>();
+  let stationCursor: string | undefined;
+  do {
+    const stationList = await kv.list({ prefix: "station:", cursor: stationCursor });
+    for (const key of stationList.keys) {
+      crawledSystemIds.add(key.name.replace("station:", ""));
+    }
+    stationCursor = stationList.list_complete ? undefined : stationList.cursor;
+  } while (stationCursor);
   const fetchedCount = crawledSystemIds.size;
   const neverFetchedIds = [...allSystemIds].filter((id) => !crawledSystemIds.has(id));
 
@@ -755,12 +760,16 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     catalogMap.set(sys.system_id, sys);
   }
 
-  // Use kv.list() to find which systems have station data (1 subrequest)
-  // Then only read a sample to stay under 1,000 subrequest limit
-  const stationList = await kv.list({ prefix: "station:" });
-  const crawledIds = new Set(
-    stationList.keys.map((k) => k.name.replace("station:", "")),
-  );
+  // Use kv.list() to find which systems have station data - paginate to get all
+  const crawledIds = new Set<string>();
+  let listCursor: string | undefined;
+  do {
+    const stationList = await kv.list({ prefix: "station:", cursor: listCursor });
+    for (const key of stationList.keys) {
+      crawledIds.add(key.name.replace("station:", ""));
+    }
+    listCursor = stationList.list_complete ? undefined : stationList.cursor;
+  } while (listCursor);
 
   const crawled = crawledIds.size;
   const neverFetched = catalog.systems.length - crawled;
