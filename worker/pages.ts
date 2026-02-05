@@ -510,7 +510,7 @@ export function systemsPageHtml(data: SystemsPageData): string {
 
       return `<tr>
       <td class="num">${i + 1}</td>
-      <td><span class="mono">${esc(sys.system_id)}</span><br>${esc(sys.name)}</td>
+      <td><a href="/bikeshare-systems/${esc(sys.system_id)}"><span class="mono">${esc(sys.system_id)}</span></a><br>${esc(sys.name)}</td>
       <td>${esc(sys.location)}</td>
       <td>${esc(sys.country_code)}</td>
       <td>${coords}</td>
@@ -673,6 +673,189 @@ export function tilesStatusPageHtml(data: TilesStatusData): string {
       const q=document.getElementById("q").value.toLowerCase();
       const rows=document.getElementById("tbody").getElementsByTagName("tr");
       for(const r of rows){r.style.display=r.textContent.toLowerCase().includes(q)?"":"none";}
+    }
+  </script>
+</body>
+</html>`;
+}
+
+// ── Bikeshare system detail page ─────────────────────────────────────
+
+export interface BikeshareSystemData {
+  system_id: string;
+  name: string;
+  location: string;
+  country_code: string;
+  url: string;
+  auto_discovery_url: string;
+  fetched_at: string | null;
+  fetched_age: string | null;
+  errors: string[];
+  station_count: number;
+  bike_count: number;
+  dock_count: number;
+  free_bike_count: number;
+  centroid: { lat: number; lon: number } | null;
+  bbox: { minLat: number; maxLat: number; minLon: number; maxLon: number } | null;
+  stations: Array<{
+    station_id: string;
+    name: string;
+    lat: number;
+    lon: number;
+    bikes: number;
+    docks: number | null;
+    capacity: number | null;
+  }>;
+  free_bikes: Array<{
+    bike_id: string;
+    lat: number;
+    lon: number;
+    vehicle_type_id: string | null;
+    is_reserved: boolean;
+    is_disabled: boolean;
+  }>;
+}
+
+const SYSTEM_DETAIL_CSS = `
+.info-grid { display:grid; grid-template-columns:auto 1fr; gap:0.3rem 1rem; margin:1rem 0; }
+.info-grid dt { font-weight:600; color:#666; }
+.info-grid dd { margin:0; }
+.error-list { background:#fff0f0; border:1px solid #fcc; padding:0.5rem 1rem; margin:1rem 0; border-radius:4px; }
+.error-list li { color:#c33; font-family:monospace; font-size:0.85rem; }
+.map-link { display:inline-block; margin-top:0.5rem; padding:0.3rem 0.6rem; background:#0066cc; color:#fff; text-decoration:none; border-radius:4px; font-size:0.85rem; }
+.map-link:hover { background:#0055aa; }
+td.num { text-align:right; font-variant-numeric:tabular-nums; }
+.station-name { max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.search { margin:0.5rem 0 1rem; padding:0.4rem 0.6rem; width:100%; max-width:400px; font-size:0.95rem; border:1px solid #ccc; border-radius:4px; }
+.tabs { display:flex; gap:0.5rem; margin:1rem 0; }
+.tab { padding:0.4rem 0.8rem; background:#eee; border:none; cursor:pointer; border-radius:4px 4px 0 0; }
+.tab.active { background:#fff; border:1px solid #ddd; border-bottom:none; }
+.tab-content { display:none; }
+.tab-content.active { display:block; }
+`;
+
+export function bikeshareSystemPageHtml(data: BikeshareSystemData): string {
+  const hasStations = data.stations.length > 0;
+  const hasFreeBikes = data.free_bikes.length > 0;
+
+  const summaryCards = [
+    card("Stations", data.station_count),
+    card("Bikes at Stations", data.bike_count),
+    card("Free Bikes", data.free_bike_count),
+    card("Total Docks", data.dock_count),
+  ].join("\n");
+
+  const stationRows = data.stations
+    .slice(0, 500)
+    .map((s, i) => {
+      const mapUrl = `https://www.google.com/maps?q=${s.lat},${s.lon}`;
+      return `<tr>
+        <td class="num">${i + 1}</td>
+        <td class="station-name" title="${esc(s.name)}">${esc(s.name)}</td>
+        <td class="num">${s.bikes}</td>
+        <td class="num">${s.docks ?? "—"}</td>
+        <td class="num">${s.capacity ?? "—"}</td>
+        <td><a href="${mapUrl}" target="_blank">${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}</a></td>
+      </tr>`;
+    })
+    .join("\n");
+
+  const freeBikeRows = data.free_bikes
+    .slice(0, 500)
+    .map((b, i) => {
+      const mapUrl = `https://www.google.com/maps?q=${b.lat},${b.lon}`;
+      const status = b.is_disabled ? "disabled" : b.is_reserved ? "reserved" : "available";
+      const statusCls = b.is_disabled ? "err" : b.is_reserved ? "warn" : "ok";
+      return `<tr>
+        <td class="num">${i + 1}</td>
+        <td class="mono">${esc(b.bike_id.slice(0, 12))}${b.bike_id.length > 12 ? "…" : ""}</td>
+        <td>${b.vehicle_type_id ? esc(b.vehicle_type_id) : "—"}</td>
+        <td class="${statusCls}">${status}</td>
+        <td><a href="${mapUrl}" target="_blank">${b.lat.toFixed(5)}, ${b.lon.toFixed(5)}</a></td>
+      </tr>`;
+    })
+    .join("\n");
+
+  const errorsHtml = data.errors.length > 0
+    ? `<ul class="error-list">${data.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul>`
+    : "";
+
+  const centroidHtml = data.centroid
+    ? `<a href="https://www.google.com/maps?q=${data.centroid.lat},${data.centroid.lon}" target="_blank">${data.centroid.lat.toFixed(4)}, ${data.centroid.lon.toFixed(4)}</a>`
+    : "—";
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${esc(data.name)} - Bikeshare System</title>
+  <style>${CSS}${STATUS_CSS}${SYSTEM_DETAIL_CSS}</style>
+</head>
+<body>
+  <main>
+    <h1>${esc(data.name)}</h1>
+    <p class="meta">${esc(data.location)}, ${esc(data.country_code)} · <code>${esc(data.system_id)}</code></p>
+
+    <dl class="info-grid">
+      <dt>Website</dt>
+      <dd><a href="${esc(data.url)}" target="_blank">${esc(data.url)}</a></dd>
+      <dt>GBFS Feed</dt>
+      <dd><a href="${esc(data.auto_discovery_url)}" target="_blank">${esc(data.auto_discovery_url)}</a></dd>
+      <dt>Last Fetched</dt>
+      <dd>${data.fetched_at ? `${esc(data.fetched_at)} (${data.fetched_age})` : "Never"}</dd>
+      <dt>Centroid</dt>
+      <dd>${centroidHtml}</dd>
+    </dl>
+
+    ${errorsHtml}
+
+    <div class="cards">${summaryCards}</div>
+
+    <div class="tabs">
+      <button class="tab${hasStations ? " active" : ""}" onclick="showTab('stations')">Stations (${data.station_count})</button>
+      <button class="tab${!hasStations && hasFreeBikes ? " active" : ""}" onclick="showTab('bikes')">Free Bikes (${data.free_bike_count})</button>
+    </div>
+
+    <div id="stations" class="tab-content${hasStations ? " active" : ""}">
+      <input class="search" type="text" placeholder="Filter stations..." oninput="filterTable('stations-table', this.value)">
+      <table id="stations-table">
+        <thead>
+          <tr><th>#</th><th>Name</th><th>Bikes</th><th>Docks</th><th>Capacity</th><th>Location</th></tr>
+        </thead>
+        <tbody>${stationRows || '<tr><td colspan="6">No stations</td></tr>'}</tbody>
+      </table>
+      ${data.stations.length > 500 ? `<p class="meta">Showing first 500 of ${data.station_count} stations</p>` : ""}
+    </div>
+
+    <div id="bikes" class="tab-content${!hasStations && hasFreeBikes ? " active" : ""}">
+      <input class="search" type="text" placeholder="Filter bikes..." oninput="filterTable('bikes-table', this.value)">
+      <table id="bikes-table">
+        <thead>
+          <tr><th>#</th><th>Bike ID</th><th>Type</th><th>Status</th><th>Location</th></tr>
+        </thead>
+        <tbody>${freeBikeRows || '<tr><td colspan="5">No free bikes</td></tr>'}</tbody>
+      </table>
+      ${data.free_bikes.length > 500 ? `<p class="meta">Showing first 500 of ${data.free_bike_count} free bikes</p>` : ""}
+    </div>
+
+    <p style="margin-top:2rem">
+      <a href="/station/${esc(data.system_id)}">JSON API</a> |
+      <a href="/systems?format=html">All Systems</a> |
+      <a href="/">&larr; Home</a>
+    </p>
+  </main>
+  <script>
+    function showTab(id) {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      document.querySelector('[onclick="showTab(\\'' + id + '\\')"]').classList.add('active');
+    }
+    function filterTable(tableId, query) {
+      const q = query.toLowerCase();
+      const rows = document.getElementById(tableId).getElementsByTagName('tbody')[0].getElementsByTagName('tr');
+      for (const r of rows) { r.style.display = r.textContent.toLowerCase().includes(q) ? '' : 'none'; }
     }
   </script>
 </body>

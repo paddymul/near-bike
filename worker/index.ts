@@ -44,9 +44,11 @@ import {
   ingestStatusPageHtml,
   systemsPageHtml,
   tilesStatusPageHtml,
+  bikeshareSystemPageHtml,
   type IngestStatusData,
   type SystemsPageData,
   type TilesStatusData,
+  type BikeshareSystemData,
 } from "./pages.js";
 import { runPlanner } from "./planner.js";
 import { handleTileCrawl } from "./tile-crawl.js";
@@ -200,6 +202,135 @@ async function handleGetStation(
     expirationTtl: 86400,
   });
 
+  return json(data);
+}
+
+async function handleBikeshareSystem(
+  kv: KVNamespace,
+  systemId: string,
+  url: URL,
+  request: Request,
+): Promise<Response> {
+  const wantsHtml = wantsHtmlResponse(url, request);
+
+  // Load catalog to get system info
+  const catalog = await loadCatalog(kv);
+  if (!catalog) {
+    if (wantsHtml) return html(errorPageHtml("Systems catalog not yet fetched."));
+    return jsonError("Systems catalog not yet fetched. Hit /systems/refresh first.", 404);
+  }
+
+  const system = findSystem(catalog, systemId);
+  if (!system) {
+    if (wantsHtml) return html(errorPageHtml(`System "${systemId}" not found.`));
+    return jsonError(`System "${systemId}" not found in catalog.`, 404);
+  }
+
+  // Load cached station data
+  const cachedRaw = await kv.get(kvStationKey(systemId));
+  let stationData: SystemStationData | null = null;
+  if (cachedRaw) {
+    stationData = JSON.parse(cachedRaw) as SystemStationData;
+  }
+
+  // Build response data
+  const stations: BikeshareSystemData["stations"] = [];
+  const freeBikes: BikeshareSystemData["free_bikes"] = [];
+  let bikeCount = 0;
+  let dockCount = 0;
+
+  if (stationData?.station_information?.data?.stations) {
+    const stationInfo = stationData.station_information.data.stations;
+    const statusMap = new Map<string, { bikes: number; docks: number | null }>();
+
+    if (stationData.station_status?.data?.stations) {
+      for (const s of stationData.station_status.data.stations) {
+        statusMap.set(s.station_id, {
+          bikes: s.num_bikes_available ?? 0,
+          docks: s.num_docks_available ?? null,
+        });
+      }
+    }
+
+    for (const info of stationInfo) {
+      const status = statusMap.get(info.station_id);
+      const bikes = status?.bikes ?? 0;
+      const docks = status?.docks ?? null;
+      bikeCount += bikes;
+      if (docks !== null) dockCount += docks;
+
+      stations.push({
+        station_id: info.station_id,
+        name: info.name,
+        lat: Number(info.lat),
+        lon: Number(info.lon),
+        bikes,
+        docks,
+        capacity: info.capacity ?? null,
+      });
+    }
+  }
+
+  if (stationData?.free_bike_status?.data?.bikes) {
+    for (const bike of stationData.free_bike_status.data.bikes) {
+      freeBikes.push({
+        bike_id: bike.bike_id,
+        lat: Number(bike.lat),
+        lon: Number(bike.lon),
+        vehicle_type_id: bike.vehicle_type_id ?? null,
+        is_reserved: bike.is_reserved,
+        is_disabled: bike.is_disabled,
+      });
+    }
+  }
+
+  // Compute centroid and bbox
+  let centroid: { lat: number; lon: number } | null = null;
+  let bbox: { minLat: number; maxLat: number; minLon: number; maxLon: number } | null = null;
+
+  const allPoints = [
+    ...stations.map((s) => ({ lat: s.lat, lon: s.lon })),
+    ...freeBikes.map((b) => ({ lat: b.lat, lon: b.lon })),
+  ].filter((p) => isFinite(p.lat) && isFinite(p.lon) && (p.lat !== 0 || p.lon !== 0));
+
+  if (allPoints.length > 0) {
+    let sumLat = 0, sumLon = 0;
+    let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+    for (const p of allPoints) {
+      sumLat += p.lat;
+      sumLon += p.lon;
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    }
+    centroid = { lat: sumLat / allPoints.length, lon: sumLon / allPoints.length };
+    bbox = { minLat, maxLat, minLon, maxLon };
+  }
+
+  const data: BikeshareSystemData = {
+    system_id: system.system_id,
+    name: system.name,
+    location: system.location,
+    country_code: system.country_code,
+    url: system.url,
+    auto_discovery_url: system.auto_discovery_url,
+    fetched_at: stationData?.fetched_at ?? null,
+    fetched_age: stationData?.fetched_at ? timeAgo(stationData.fetched_at) : null,
+    errors: stationData?.errors ?? [],
+    station_count: stations.length,
+    bike_count: bikeCount,
+    dock_count: dockCount,
+    free_bike_count: freeBikes.length,
+    centroid,
+    bbox,
+    stations,
+    free_bikes: freeBikes,
+  };
+
+  if (wantsHtml) {
+    return html(bikeshareSystemPageHtml(data));
+  }
   return json(data);
 }
 
@@ -893,6 +1024,9 @@ function matchRoute(
   const availMatch = pathname.match(/^\/availability\/([^/]+)$/);
   if (availMatch) return { handler: "getAvailability", param: availMatch[1] };
 
+  const bikeshareSystemMatch = pathname.match(/^\/bikeshare-systems\/([^/]+)$/);
+  if (bikeshareSystemMatch) return { handler: "bikeshareSystem", param: bikeshareSystemMatch[1] };
+
   return null;
 }
 
@@ -959,6 +1093,8 @@ export default {
         return handleGetStation(env.GBFS_KV, route.param!);
       case "getAvailability":
         return handleGetAvailability(env.GBFS_KV, route.param!);
+      case "bikeshareSystem":
+        return handleBikeshareSystem(env.GBFS_KV, route.param!, url, request);
       case "getNearest":
         return handleGetNearest(env.GBFS_KV, url);
       case "ingestInit":
