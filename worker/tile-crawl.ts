@@ -21,9 +21,11 @@ import {
   stationDataToAvailabilityInput,
 } from "../src/lib/fetch-availability.js";
 import { extractPoints, buildTile } from "../src/lib/geo-tile.js";
+import { computeSystemMeta } from "../src/lib/box-assign-meta.js";
 import {
   kvTileMetaKey,
   kvStationKey,
+  kvSystemMetaKey,
   kvTileKey,
   type TileMeta,
   type TileSystemInfo,
@@ -165,6 +167,15 @@ async function fetchSystem(
   await env.GBFS_KV.put(stationKey, JSON.stringify(stationData), {
     expirationTtl: 86400,
   });
+
+  // Write lightweight system-meta for the planner (1 KV write, ~200 bytes)
+  // This avoids the planner needing to read full station data for all systems.
+  const meta = computeSystemMeta(stationData);
+  if (meta) {
+    await env.GBFS_KV.put(kvSystemMetaKey(sys.system_id), JSON.stringify(meta), {
+      expirationTtl: 86400,
+    });
+  }
 
   return stationData;
 }

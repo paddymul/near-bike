@@ -16,18 +16,17 @@
 
 import {
   assignBoxesFromMeta,
-  computeSystemMeta,
   type SystemMeta,
   type MetaBoxAssignment,
 } from "../src/lib/box-assign-meta.js";
 import { buildBoxIndex } from "../src/lib/geo-tile.js";
 import type { BoxAssignment } from "../src/lib/box-assign.js";
-import type { StationPoint, SystemStationData } from "../src/types/gbfs.js";
+import type { StationPoint } from "../src/types/gbfs.js";
 import {
   assignCohorts,
   systemToTileInfo,
   kvTileMetaKey,
-  kvStationKey,
+  kvSystemMetaKey,
   type TileMeta,
   type TileCohortMap,
   KV_TILE_COHORTS,
@@ -95,44 +94,62 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   let uncrawledSystemIds: string[] = [];
 
   if (!isColdStart) {
-    // List station keys to know which systems have data, avoiding
-    // blind reads of all 1,200+ systems (which would exceed the
-    // 1,000 subrequest limit). Paginate to get all keys.
-    const crawledIds = new Set<string>();
-    let cursor: string | undefined;
-    do {
-      const stationList = await kv.list({ prefix: "station:", cursor });
-      for (const key of stationList.keys) {
-        crawledIds.add(key.name.replace("station:", ""));
+    // Read all system-meta from a single consolidated blob.
+    // This is updated incrementally by tile-crawl.
+    // Single read = 1 subrequest instead of 1000+.
+    const allMetaRaw = await kv.get("all-system-meta");
+    if (allMetaRaw) {
+      try {
+        const allMeta = JSON.parse(allMetaRaw) as Record<string, SystemMeta>;
+        const crawledIds = new Set(Object.keys(allMeta));
+
+        // Identify uncrawled systems
+        uncrawledSystemIds = systemIds.filter((id) => !crawledIds.has(id));
+
+        // Collect all metas
+        for (const meta of Object.values(allMeta)) {
+          metas.push(meta);
+        }
+      } catch {
+        // Fallback: treat all as uncrawled if blob is invalid
+        uncrawledSystemIds = systemIds;
       }
-      cursor = stationList.list_complete ? undefined : stationList.cursor;
-    } while (cursor);
+    } else {
+      // No consolidated meta yet - fall back to listing system-meta keys
+      // This is a one-time migration path
+      const metaKeys: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const metaList = await kv.list({ prefix: "system-meta:", cursor });
+        for (const key of metaList.keys) {
+          metaKeys.push(key.name);
+        }
+        cursor = metaList.list_complete ? undefined : metaList.cursor;
+      } while (cursor);
 
-    // Read only crawled systems' station data
-    const crawledSystemIds = systemIds.filter((id) => crawledIds.has(id));
-    uncrawledSystemIds = systemIds.filter((id) => !crawledIds.has(id));
+      const crawledIds = new Set<string>();
+      for (const key of metaKeys) {
+        crawledIds.add(key.replace("system-meta:", ""));
+      }
 
-    for (let i = 0; i < crawledSystemIds.length; i += BATCH_SIZE) {
-      const batch = crawledSystemIds.slice(i, i + BATCH_SIZE);
-      const results = await Promise.all(
-        batch.map((id) => kv.get(kvStationKey(id))),
-      );
+      uncrawledSystemIds = systemIds.filter((id) => !crawledIds.has(id));
 
-      for (let j = 0; j < batch.length; j++) {
-        const raw = results[j];
-        const systemId = batch[j]!;
+      // Read system-meta values in batches
+      for (let i = 0; i < metaKeys.length; i += BATCH_SIZE) {
+        const batch = metaKeys.slice(i, i + BATCH_SIZE);
+        const results = await Promise.all(batch.map((key) => kv.get(key)));
 
-        if (raw) {
-          const stationData = JSON.parse(raw) as SystemStationData;
-          const meta = computeSystemMeta(stationData);
-          if (meta) {
-            metas.push(meta);
-            continue;
+        for (let j = 0; j < batch.length; j++) {
+          const raw = results[j];
+          if (raw) {
+            try {
+              const meta = JSON.parse(raw) as SystemMeta;
+              metas.push(meta);
+            } catch {
+              // Invalid meta
+            }
           }
         }
-
-        // Station key existed but data was empty/invalid - treat as uncrawled
-        uncrawledSystemIds.push(systemId);
       }
     }
   } else {

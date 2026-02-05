@@ -56,6 +56,7 @@ import {
   getCohortForMinute,
   DEFAULT_NUM_COHORTS,
   kvStationKey,
+  kvSystemMetaKey,
   kvTileKey,
   KV_TILE_COHORTS,
   KV_BOX_INDEX,
@@ -65,6 +66,7 @@ import {
   type TileCrawlMessage,
   type TileMeta,
 } from "../src/lib/tile-scheduling.js";
+import { computeSystemMeta } from "../src/lib/box-assign-meta.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -201,6 +203,14 @@ async function handleGetStation(
   await kv.put(kvStationKey(systemId), JSON.stringify(data), {
     expirationTtl: 86400,
   });
+
+  // Also write system-meta for the planner
+  const meta = computeSystemMeta(data);
+  if (meta) {
+    await kv.put(kvSystemMetaKey(systemId), JSON.stringify(meta), {
+      expirationTtl: 86400,
+    });
+  }
 
   return json(data);
 }
@@ -500,6 +510,134 @@ async function handleIngestInit(env: Env): Promise<Response> {
   });
 }
 
+/**
+ * Migrate existing station data to system-meta keys.
+ * This is a one-time migration to bootstrap system-meta for existing crawled systems.
+ */
+async function handleMigrateSystemMeta(env: Env): Promise<Response> {
+  const kv = env.GBFS_KV;
+  const BATCH = 50;
+  const MAX_MIGRATE = 200; // Stay under subrequest limit
+
+  // List station keys (paginate)
+  const stationKeys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const list = await kv.list({ prefix: "station:", cursor });
+    for (const key of list.keys) {
+      stationKeys.push(key.name);
+    }
+    cursor = list.list_complete ? undefined : list.cursor;
+  } while (cursor && stationKeys.length < MAX_MIGRATE);
+
+  // Check which already have system-meta
+  const existing = new Set<string>();
+  let metaCursor: string | undefined;
+  do {
+    const list = await kv.list({ prefix: "system-meta:", cursor: metaCursor });
+    for (const key of list.keys) {
+      existing.add(key.name.replace("system-meta:", ""));
+    }
+    metaCursor = list.list_complete ? undefined : list.cursor;
+  } while (metaCursor);
+
+  // Find station keys without system-meta
+  const toMigrate = stationKeys
+    .map((k) => k.replace("station:", ""))
+    .filter((id) => !existing.has(id))
+    .slice(0, MAX_MIGRATE);
+
+  if (toMigrate.length === 0) {
+    return json({ ok: true, migrated: 0, message: "All systems already have meta" });
+  }
+
+  let migrated = 0;
+  for (let i = 0; i < toMigrate.length; i += BATCH) {
+    const batch = toMigrate.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map((id) => kv.get(kvStationKey(id))),
+    );
+
+    for (let j = 0; j < batch.length; j++) {
+      const raw = results[j];
+      const systemId = batch[j]!;
+      if (raw) {
+        try {
+          const data = JSON.parse(raw) as SystemStationData;
+          const meta = computeSystemMeta(data);
+          if (meta) {
+            await kv.put(kvSystemMetaKey(systemId), JSON.stringify(meta), {
+              expirationTtl: 86400,
+            });
+            migrated++;
+          }
+        } catch {
+          // Skip invalid data
+        }
+      }
+    }
+  }
+
+  return json({
+    ok: true,
+    migrated,
+    remaining: toMigrate.length - migrated,
+    hint: toMigrate.length >= MAX_MIGRATE ? "Call again to migrate more" : "Done",
+  });
+}
+
+/**
+ * Consolidate system-meta keys into a single all-system-meta blob.
+ * This allows the planner to read all metas with 1 KV read.
+ */
+async function handleConsolidateMeta(env: Env): Promise<Response> {
+  const kv = env.GBFS_KV;
+  const BATCH = 100;
+
+  // List all system-meta keys
+  const metaKeys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const list = await kv.list({ prefix: "system-meta:", cursor });
+    for (const key of list.keys) {
+      metaKeys.push(key.name);
+    }
+    cursor = list.list_complete ? undefined : list.cursor;
+  } while (cursor);
+
+  if (metaKeys.length === 0) {
+    return json({ ok: true, consolidated: 0, message: "No system-meta keys found" });
+  }
+
+  // Read all metas in batches
+  const allMeta: Record<string, unknown> = {};
+  for (let i = 0; i < metaKeys.length; i += BATCH) {
+    const batch = metaKeys.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map((key) => kv.get(key)));
+
+    for (let j = 0; j < batch.length; j++) {
+      const raw = results[j];
+      const systemId = batch[j]!.replace("system-meta:", "");
+      if (raw) {
+        try {
+          allMeta[systemId] = JSON.parse(raw);
+        } catch {
+          // Skip invalid
+        }
+      }
+    }
+  }
+
+  // Write consolidated blob
+  await kv.put("all-system-meta", JSON.stringify(allMeta));
+
+  return json({
+    ok: true,
+    consolidated: Object.keys(allMeta).length,
+    size_kb: Math.round(JSON.stringify(allMeta).length / 1024),
+  });
+}
+
 async function handleKvClear(env: Env, url: URL): Promise<Response> {
   // Delete keys in batches to stay under subrequest limit.
   // Call multiple times until deleted=0.
@@ -573,6 +711,7 @@ async function handlePlannerRun(env: Env, url: URL): Promise<Response> {
 
 async function handleIngestRun(env: Env, url: URL): Promise<Response> {
   const limit = parseInt(url.searchParams.get("limit") ?? "10", 10);
+  const boxParam = url.searchParams.get("box"); // Optional: crawl specific box
 
   // Load cohort map
   const cohortsRaw = await env.GBFS_KV.get(KV_TILE_COHORTS);
@@ -582,7 +721,9 @@ async function handleIngestRun(env: Env, url: URL): Promise<Response> {
 
   const cohorts = JSON.parse(cohortsRaw) as TileCohortMap;
   const allBoxIds = Object.values(cohorts).flat();
-  const batch = allBoxIds.slice(0, limit);
+
+  // If box= param is specified, crawl just that box
+  const batch = boxParam ? [boxParam] : allBoxIds.slice(0, limit);
 
   let fetched = 0;
   let failed = 0;
@@ -1033,6 +1174,8 @@ function matchRoute(
   if (pathname === "/ingest/run") return { handler: "ingestRun" };
   if (pathname === "/planner/run") return { handler: "plannerRun" };
   if (pathname === "/kv/clear") return { handler: "kvClear" };
+  if (pathname === "/migrate/system-meta") return { handler: "migrateSystemMeta" };
+  if (pathname === "/migrate/consolidate-meta") return { handler: "consolidateMeta" };
 
   const stationMatch = pathname.match(/^\/station\/([^/]+)$/);
   if (stationMatch) return { handler: "getStation", param: stationMatch[1] };
@@ -1123,6 +1266,10 @@ export default {
         return handlePlannerRun(env, url);
       case "kvClear":
         return handleKvClear(env, url);
+      case "migrateSystemMeta":
+        return handleMigrateSystemMeta(env);
+      case "consolidateMeta":
+        return handleConsolidateMeta(env);
       default:
         return jsonError("Not found", 404);
     }

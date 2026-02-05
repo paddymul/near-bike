@@ -59,6 +59,10 @@ export function kvStationKey(systemId: string): string {
   return `station:${systemId}`;
 }
 
+export function kvSystemMetaKey(systemId: string): string {
+  return `system-meta:${systemId}`;
+}
+
 export function kvTileKey(boxId: string): string {
   return `${KV_TILE_PREFIX}${boxId}`;
 }
