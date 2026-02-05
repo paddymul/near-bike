@@ -14,6 +14,10 @@
     "compact": "tsx src/scripts/compact.ts",
     "rebuild-index": "tsx src/scripts/rebuild-index.ts",
     "smoketest": "tsx src/scripts/smoketest-nearest.ts",
+    "populate-parquet-fixture": "tsx src/scripts/populate-parquet-fixture.ts",
+    "create-local-flatbush-world": "tsx src/scripts/create-local-flatbush-world.ts",
+    "smoketest-local-vs-live": "tsx src/scripts/smoketest-local-vs-live.ts",
+    "ingest-from-parquet": "tsx src/scripts/ingest-from-parquet.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },

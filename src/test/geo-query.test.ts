@@ -364,4 +364,95 @@ describe("queryNearest", () => {
       }
     });
   });
+
+  describe("outlier-inflated bbox handling", () => {
+    /**
+     * When a system has an outlier point (e.g., one Montreal station in a
+     * Swiss bike-share), the bbox becomes enormous. The routing should:
+     * 1. Ignore giant bboxes (>40° span) for containment routing
+     * 2. Fall back to nearest centroid, finding the right local box
+     *
+     * This tests the Portsmouth NH bug where queries were routing to
+     * Seattle/Doha instead of Boston due to outlier-inflated bboxes.
+     */
+    function buildOutlierTestEnv() {
+      // Box A: Boston area (sensible, small bbox)
+      const bostonPoints = [
+        { lat: 42.36, lon: -71.06, id: "b1", system_id: "bluebikes", name: "Boston Central", type: "station" as const },
+        { lat: 42.37, lon: -71.05, id: "b2", system_id: "bluebikes", name: "Boston North", type: "station" as const },
+      ];
+
+      // Box B: Swiss system with one outlier in Montreal (creates giant bbox)
+      // Main cluster in Switzerland, one point in Montreal
+      const swissPoints = [
+        { lat: 46.95, lon: 7.45, id: "s1", system_id: "swiss_bikes", name: "Bern Station", type: "station" as const },
+        { lat: 47.05, lon: 7.55, id: "s2", system_id: "swiss_bikes", name: "Bern North", type: "station" as const },
+        // Outlier: one "car" listed in Montreal (real bug from sharedmobility.ch)
+        { lat: 45.39, lon: -73.55, id: "s3", system_id: "swiss_bikes", name: "Montreal Outlier", type: "station" as const },
+      ];
+
+      // Manually construct boxes to simulate outlier-inflated bbox
+      const boxesInput = [
+        {
+          boxId: "box-boston",
+          points: bostonPoints,
+          bbox: { minLat: 42.35, maxLat: 42.40, minLon: -71.10, maxLon: -71.00 },
+          center: computeCentroid(bostonPoints),
+          systems: ["bluebikes"],
+        },
+        {
+          boxId: "box-swiss-outlier",
+          points: swissPoints,
+          // Giant bbox spanning from Montreal (-73.55) to Switzerland (7.55) = 81° lon span
+          bbox: { minLat: 45.0, maxLat: 48.0, minLon: -74.0, maxLon: 8.0 },
+          // Centroid is still near Switzerland (weighted by 2 Swiss + 1 Montreal)
+          center: computeCentroid(swissPoints),
+          systems: ["swiss_bikes"],
+        },
+      ];
+
+      const tiles = new Map<string, ArrayBuffer>();
+      tiles.set("box-boston", buildTile(bostonPoints));
+      tiles.set("box-swiss-outlier", buildTile(swissPoints));
+      const boxIndex = parseBoxIndex(buildBoxIndex(boxesInput));
+
+      return { boxIndex, tiles, bostonPoints, swissPoints };
+    }
+
+    it("routes to nearest centroid when query is only inside outlier-inflated box", async () => {
+      const { boxIndex, tiles } = buildOutlierTestEnv();
+
+      // Portsmouth NH: 43.36, -71.07
+      // - Outside box-boston bbox (maxLat 42.40)
+      // - Inside box-swiss-outlier bbox (giant, spans -74 to +8 lon)
+      // Should fall back to nearest centroid = box-boston
+      const results = await queryNearest(43.36, -71.07, 1, boxIndex, makeLoadTile(tiles));
+
+      expect(results).toHaveLength(1);
+      expect(results[0]!.system_id).toBe("bluebikes");
+      expect(results[0]!.distance_km).toBeLessThan(200); // ~100km, not 5000km to Switzerland
+    });
+
+    it("still routes correctly when query is inside a sensible bbox", async () => {
+      const { boxIndex, tiles } = buildOutlierTestEnv();
+
+      // Query right in Boston (inside box-boston bbox)
+      const results = await queryNearest(42.36, -71.06, 1, boxIndex, makeLoadTile(tiles));
+
+      expect(results).toHaveLength(1);
+      expect(results[0]!.system_id).toBe("bluebikes");
+      expect(results[0]!.distance_km).toBeLessThan(1);
+    });
+
+    it("finds the Swiss system when querying near Switzerland", async () => {
+      const { boxIndex, tiles } = buildOutlierTestEnv();
+
+      // Query near Bern, Switzerland
+      const results = await queryNearest(47.0, 7.5, 2, boxIndex, makeLoadTile(tiles));
+
+      expect(results.length).toBeGreaterThan(0);
+      expect(results[0]!.system_id).toBe("swiss_bikes");
+      expect(results[0]!.distance_km).toBeLessThan(20);
+    });
+  });
 });

@@ -40,15 +40,34 @@ function pointInBbox(lat: number, lon: number, bbox: BBox): boolean {
   );
 }
 
+// Maximum bbox span (degrees) for a box to be considered "sensible" for containment routing.
+// Boxes with spans larger than this are likely corrupted by outlier points and should be
+// treated as if they don't contain the query. This triggers nearest-centroid fallback.
+const MAX_SENSIBLE_BBOX_SPAN = 40;
+
+/**
+ * Check if a bbox is "sensible" (not corrupted by outlier points).
+ * Bboxes larger than MAX_SENSIBLE_BBOX_SPAN degrees in either dimension
+ * are considered outlier-inflated and should not be used for containment routing.
+ */
+function isSensibleBbox(bbox: BBox): boolean {
+  const latSpan = bbox.maxLat - bbox.minLat;
+  const lonSpan = bbox.maxLon - bbox.minLon;
+  return latSpan <= MAX_SENSIBLE_BBOX_SPAN && lonSpan <= MAX_SENSIBLE_BBOX_SPAN;
+}
+
 /**
  * Resolve which box key to load for a query at (lat, lon).
  *
- * Scans all box metadata for bbox containment and picks the containing
- * box whose center is closest to the query point.  With ~150 boxes this
- * is a trivial linear scan (~150 bbox checks + a few haversine calls).
+ * Algorithm:
+ * 1. Find all boxes whose SENSIBLE bbox contains the query point.
+ *    (Bboxes >40° span are treated as outlier-inflated and ignored for containment.)
+ * 2. Pick the containing box with the closest TRUE CENTROID to the query.
+ * 3. If no sensible box contains the query, fall back to nearest centroid overall.
  *
- * Falls back to the overall nearest center (via the KDBush index) if
- * the query point is outside every box's bbox.
+ * This handles the outlier problem where one bad point (e.g., Montreal station
+ * in a Swiss bike-share) inflates the bbox to span continents. Without this fix,
+ * queries anywhere in the inflated bbox would route to the wrong tile.
  */
 function resolveBoxKey(
   lat: number,
@@ -57,16 +76,30 @@ function resolveBoxKey(
 ): string | null {
   if (boxIndex.metadata.length === 0) return null;
 
+  // Build inverse map: original insertion ID → spatial position in coords[].
+  // KDBush.finish() reorders points spatially; ids[spatialPos] = originalId.
+  const idToPos = new Uint32Array(boxIndex.index.ids.length);
+  for (let p = 0; p < boxIndex.index.ids.length; p++) {
+    idToPos[boxIndex.index.ids[p]] = p;
+  }
+
   // Linear scan: check every box's bbox for containment.
-  // Tiebreak by distance to bbox center (derived from bbox, not from
-  // KDBush coords which are spatially reordered after finish()).
+  // Only consider "sensible" bboxes (<=40° span) to avoid outlier-inflated boxes.
+  // Tiebreak by distance to the TRUE CENTROID (from KDBush coords).
   let bestKey: string | null = null;
   let bestDist = Infinity;
 
-  for (const meta of boxIndex.metadata) {
+  for (let i = 0; i < boxIndex.metadata.length; i++) {
+    const meta = boxIndex.metadata[i]!;
+    // Skip outlier-inflated boxes — they shouldn't win containment routing
+    if (!isSensibleBbox(meta.bbox)) continue;
+
     if (pointInBbox(lat, lon, meta.bbox)) {
-      const centerLat = (meta.bbox.minLat + meta.bbox.maxLat) / 2;
-      const centerLon = (meta.bbox.minLon + meta.bbox.maxLon) / 2;
+      // Look up the true centroid from KDBush coords.
+      // The center was stored at index i during buildBoxIndex().
+      const pos = idToPos[i]!;
+      const centerLon = boxIndex.index.coords[2 * pos]!;
+      const centerLat = boxIndex.index.coords[2 * pos + 1]!;
       const dist = haversineKm(lat, lon, centerLat, centerLon);
       if (dist < bestDist) {
         bestDist = dist;
@@ -75,7 +108,9 @@ function resolveBoxKey(
     }
   }
 
-  // Fallback: query is outside all bboxes — use nearest center
+  // Fallback: query is outside all sensible bboxes — use nearest center
+  // This also handles the case where the query is inside giant outlier boxes
+  // but not inside any sensible boxes.
   if (!bestKey) {
     const nearest = around(boxIndex.index, lon, lat, 1);
     if (nearest.length > 0) {
