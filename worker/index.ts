@@ -755,13 +755,24 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     catalogMap.set(sys.system_id, sys);
   }
 
-  // Sample station data for crawl status (batch reads)
-  const systemIds = [...catalogMap.keys()];
-  const stationDataMap = new Map<string, SystemStationData>();
-  const BATCH = 50;
+  // Use kv.list() to find which systems have station data (1 subrequest)
+  // Then only read a sample to stay under 1,000 subrequest limit
+  const stationList = await kv.list({ prefix: "station:" });
+  const crawledIds = new Set(
+    stationList.keys.map((k) => k.name.replace("station:", "")),
+  );
 
-  for (let i = 0; i < systemIds.length; i += BATCH) {
-    const batch = systemIds.slice(i, i + BATCH);
+  const crawled = crawledIds.size;
+  const neverFetched = catalog.systems.length - crawled;
+
+  // Sample up to 300 station records for display details
+  const BATCH = 50;
+  const MAX_SAMPLE = 300;
+  const stationDataMap = new Map<string, SystemStationData>();
+  const sampleIds = [...crawledIds].slice(0, MAX_SAMPLE);
+
+  for (let i = 0; i < sampleIds.length; i += BATCH) {
+    const batch = sampleIds.slice(i, i + BATCH);
     const results = await Promise.all(
       batch.map((id) => kv.get(kvStationKey(id))),
     );
@@ -772,17 +783,12 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     }
   }
 
-  let crawled = 0;
-  let neverFetched = 0;
-
   const systems: SystemsPageData["systems"] = [];
 
   for (const [id, cat] of catalogMap) {
     const data = stationDataMap.get(id);
-    const lastSuccess = data?.fetched_at ?? null;
-
-    if (lastSuccess) crawled++;
-    else neverFetched++;
+    const hasCrawled = crawledIds.has(id);
+    const lastSuccess = data?.fetched_at ?? (hasCrawled ? "unknown" : null);
 
     let stationCount: number | null = null;
     let bikeCount: number | null = null;
@@ -819,8 +825,8 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
       country_code: cat.country_code ?? "",
       lat,
       lon,
-      last_success_at: lastSuccess,
-      last_success_age: lastSuccess ? timeAgo(lastSuccess) : null,
+      last_success_at: lastSuccess === "unknown" ? null : lastSuccess,
+      last_success_age: data?.fetched_at ? timeAgo(data.fetched_at) : (hasCrawled ? "crawled" : null),
       last_failure_at: null,
       last_failure_age: null,
       station_count: stationCount,
@@ -1010,6 +1016,7 @@ function matchRoute(
   if (pathname === "/systems") return { handler: "getSystems" };
   if (pathname === "/systems/refresh") return { handler: "refreshSystems" };
   if (pathname === "/systems/status") return { handler: "systemsStatus" };
+  if (pathname === "/bikeshare-systems") return { handler: "systemsStatus" };
   if (pathname === "/tiles/status") return { handler: "tilesStatus" };
   if (pathname === "/nearest") return { handler: "getNearest" };
   if (pathname === "/ingest/init") return { handler: "ingestInit" };
