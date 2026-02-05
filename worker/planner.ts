@@ -1,160 +1,176 @@
 /**
- * Box assignment planner for Cloudflare Workers.
+ * Daily planner for tile-based crawl architecture.
  *
- * Reads system metadata from KV, runs the metadata-based box assignment
- * algorithm, and enqueues tile build jobs for changed boxes.
+ * Reads the systems catalog + station data from KV, runs box assignment,
+ * and writes out:
+ *   - tile-meta:{boxId} for each tile (self-contained crawl manifest)
+ *   - tile-cohorts (modulo scheduling map)
+ *   - tile:box-index (spatial routing index for queries)
  *
- * Triggered by cron (every 10 min) when the plan:dirty flag is set,
+ * Triggered by the daily cron (0 3 * * *) after catalog refresh,
  * or manually via /planner/run.
+ *
+ * Also used by /ingest/init for cold-start setup (same logic, but
+ * without station data — uses catalog alone for rough grouping).
  */
 
 import {
   assignBoxesFromMeta,
+  computeSystemMeta,
   type SystemMeta,
   type MetaBoxAssignment,
 } from "../src/lib/box-assign-meta.js";
+import { buildBoxIndex } from "../src/lib/geo-tile.js";
+import type { BoxAssignment } from "../src/lib/box-assign.js";
+import type { StationPoint, SystemStationData } from "../src/types/gbfs.js";
+import {
+  assignCohorts,
+  systemToTileInfo,
+  kvTileMetaKey,
+  kvStationKey,
+  type TileMeta,
+  type TileCohortMap,
+  KV_TILE_COHORTS,
+  KV_BOX_INDEX,
+  KV_SYSTEMS_CATALOG,
+} from "../src/lib/tile-scheduling.js";
+import type { SystemsCatalog, GbfsSystem } from "../src/types/gbfs.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
 export interface PlannerEnv {
   GBFS_KV: KVNamespace;
-  TILE_QUEUE: Queue;
 }
 
-export interface TileBuildMessage {
-  boxId: string;
-  system_ids: string[];
+export interface PlannerResult {
+  total_boxes: number;
+  total_systems: number;
+  tiles_written: number;
 }
-
-// ── KV keys ──────────────────────────────────────────────────────────
-
-const META_ALL = "meta:all";
-const PLAN_DIRTY = "plan:dirty";
-const PLAN_BOXES = "plan:boxes";
 
 // ── Planner ──────────────────────────────────────────────────────────
 
 /**
- * Run the planner if the dirty flag is set.
- * Returns true if the planner ran, false if skipped (not dirty).
- */
-export async function runPlannerIfDirty(env: PlannerEnv): Promise<boolean> {
-  const dirty = await env.GBFS_KV.get(PLAN_DIRTY);
-  if (!dirty) return false;
-
-  await runPlanner(env);
-  return true;
-}
-
-/**
- * Run the box assignment planner unconditionally.
+ * Run the full planner: catalog + station data → tile assignments.
  *
- * 1. Load all system metadata from KV
- * 2. Run assignBoxesFromMeta()
- * 3. Diff against previous plan
- * 4. Enqueue tile builds for changed boxes
- * 5. Save new plan and clear dirty flag
+ * 1. Load systems catalog from KV
+ * 2. Load station data per system to compute metadata (or use catalog
+ *    fields for rough grouping if no station data exists yet)
+ * 3. Run assignBoxesFromMeta()
+ * 4. Write tile-meta:{boxId} for each tile
+ * 5. Write tile-cohorts
+ * 6. Write tile:box-index
  */
-export async function runPlanner(env: PlannerEnv): Promise<{
-  total_boxes: number;
-  changed_boxes: number;
-  total_systems: number;
-  changed: MetaBoxAssignment[];
-}> {
-  // Step 1: Load all system metadata from single KV key (1 read)
-  const metaRaw = await env.GBFS_KV.get(META_ALL);
-  const metaMap: Record<string, SystemMeta> = metaRaw ? JSON.parse(metaRaw) : {};
-  const metas = Object.values(metaMap);
+export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
+  const kv = env.GBFS_KV;
 
-  if (metas.length === 0) {
-    return { total_boxes: 0, changed_boxes: 0, total_systems: 0, changed: [] };
+  // Step 1: Load catalog
+  const catalogRaw = await kv.get(KV_SYSTEMS_CATALOG);
+  if (!catalogRaw) {
+    return { total_boxes: 0, total_systems: 0, tiles_written: 0 };
+  }
+  const catalog = JSON.parse(catalogRaw) as SystemsCatalog;
+
+  // Step 2: Build system metadata from station data where available
+  const metas: SystemMeta[] = [];
+  const systemMap = new Map<string, GbfsSystem>();
+  for (const sys of catalog.systems) {
+    systemMap.set(sys.system_id, sys);
   }
 
-  // Step 2: Run box assignment
-  const newPlan = assignBoxesFromMeta(metas);
+  // Read station data for systems that have been crawled.
+  // We read in batches to stay within the 1,000 subrequest limit.
+  // With ~1,200 systems, we need at most 2 pages of reads.
+  const systemIds = catalog.systems.map((s) => s.system_id);
+  const BATCH_SIZE = 50;
 
-  // Step 3: Load previous plan and diff
-  const prevRaw = await env.GBFS_KV.get(PLAN_BOXES);
-  const prevPlan: MetaBoxAssignment[] = prevRaw
-    ? (JSON.parse(prevRaw) as MetaBoxAssignment[])
-    : [];
+  for (let i = 0; i < systemIds.length; i += BATCH_SIZE) {
+    const batch = systemIds.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map((id) => kv.get(kvStationKey(id))),
+    );
 
-  const changedBoxes = diffPlans(prevPlan, newPlan);
+    for (let j = 0; j < batch.length; j++) {
+      const raw = results[j];
+      const systemId = batch[j]!;
+      const sys = systemMap.get(systemId)!;
 
-  // Step 4: Enqueue tile builds for changed boxes
-  for (const box of changedBoxes) {
-    const msg: TileBuildMessage = {
-      boxId: box.boxId,
-      system_ids: box.system_ids,
-    };
-    await env.TILE_QUEUE.send(msg);
-  }
+      if (raw) {
+        // Have station data — compute real metadata
+        const stationData = JSON.parse(raw) as SystemStationData;
+        const meta = computeSystemMeta(stationData);
+        if (meta) {
+          metas.push(meta);
+          continue;
+        }
+      }
 
-  // Also enqueue a special "finalize" message to rebuild the box-index
-  // after all tile builds complete (sent last, processed last due to FIFO)
-  if (changedBoxes.length > 0) {
-    await env.TILE_QUEUE.send({
-      boxId: "__finalize__",
-      system_ids: [],
-    } satisfies TileBuildMessage);
-  }
-
-  // Step 5: Save new plan and clear dirty flag
-  await env.GBFS_KV.put(PLAN_BOXES, JSON.stringify(newPlan));
-  await env.GBFS_KV.delete(PLAN_DIRTY);
-
-  return {
-    total_boxes: newPlan.length,
-    changed_boxes: changedBoxes.length,
-    total_systems: metas.length,
-    changed: changedBoxes,
-  };
-}
-
-// ── Plan diffing ─────────────────────────────────────────────────────
-
-/**
- * Compare old and new plans, returning boxes that need rebuilding.
- *
- * A box is "changed" if:
- * - It's new (doesn't exist in old plan)
- * - Its system membership changed
- * - It was removed (old boxes not in new plan also need cleanup)
- *
- * For simplicity, if the number of boxes changed at all we rebuild
- * everything — box IDs are sequential so any insertion/removal
- * shifts all subsequent IDs.
- */
-function diffPlans(
-  oldPlan: MetaBoxAssignment[],
-  newPlan: MetaBoxAssignment[],
-): MetaBoxAssignment[] {
-  // If box count changed, all boxes are potentially affected
-  if (oldPlan.length !== newPlan.length) {
-    return newPlan;
-  }
-
-  // Same count: compare per-box system membership
-  const changed: MetaBoxAssignment[] = [];
-  const oldMap = new Map<string, string[]>();
-  for (const box of oldPlan) {
-    oldMap.set(box.boxId, box.system_ids);
-  }
-
-  for (const box of newPlan) {
-    const oldSystems = oldMap.get(box.boxId);
-    if (!oldSystems || !arraysEqual(oldSystems, box.system_ids)) {
-      changed.push(box);
+      // No station data or empty — create synthetic metadata from catalog.
+      // Uses a single point at (0,0) weighted by 1 so it participates in
+      // box assignment but doesn't dominate geography. The daily planner
+      // will refine once real station data is available.
+      metas.push({
+        system_id: systemId,
+        point_count: 1,
+        station_count: 0,
+        bike_count: 0,
+        bbox: { minLat: 0, maxLat: 0, minLon: 0, maxLon: 0 },
+        centroid: { lat: 0, lon: 0 },
+      });
     }
   }
 
-  return changed;
-}
-
-function arraysEqual(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
+  if (metas.length === 0) {
+    return { total_boxes: 0, total_systems: 0, tiles_written: 0 };
   }
-  return true;
+
+  // Step 3: Run box assignment
+  const boxes = assignBoxesFromMeta(metas);
+
+  // Step 4: Write tile-meta:{boxId} for each tile
+  // Build lookup: system_id → GbfsSystem for creating TileSystemInfo
+  let tilesWritten = 0;
+
+  for (let i = 0; i < boxes.length; i += BATCH_SIZE) {
+    const batch = boxes.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map((box) => {
+        const tileMeta: TileMeta = {
+          boxId: box.boxId,
+          bbox: box.bbox,
+          center: box.center,
+          systems: box.system_ids
+            .map((id) => {
+              const sys = systemMap.get(id);
+              return sys ? systemToTileInfo(sys) : null;
+            })
+            .filter((s): s is NonNullable<typeof s> => s !== null),
+        };
+        tilesWritten++;
+        return kv.put(kvTileMetaKey(box.boxId), JSON.stringify(tileMeta));
+      }),
+    );
+  }
+
+  // Step 5: Write cohort map
+  const boxIds = boxes.map((b) => b.boxId);
+  const cohorts = assignCohorts(boxIds);
+  await kv.put(KV_TILE_COHORTS, JSON.stringify(cohorts));
+
+  // Step 6: Write box-index (spatial routing tile for queries)
+  const boxAssignments: BoxAssignment[] = boxes.map((meta) => ({
+    boxId: meta.boxId,
+    center: meta.center,
+    bbox: meta.bbox,
+    systems: meta.system_ids,
+    points: new Array(meta.point_count) as StationPoint[],
+  }));
+  const indexBuffer = buildBoxIndex(boxAssignments);
+  await kv.put(KV_BOX_INDEX, indexBuffer);
+
+  return {
+    total_boxes: boxes.length,
+    total_systems: metas.length,
+    tiles_written: tilesWritten,
+  };
 }

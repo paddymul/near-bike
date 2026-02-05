@@ -9,38 +9,23 @@ binding = "GBFS_KV"
 preview_id = "8b1993dc82aa47028f9f0cfbc7543fcb"
 id = "91c4c8e001fe4feebf227756264e5228"
 
-# binding = "GBFS_KV"
-# id = "placeholder-production-id"
-# preview_id = "placeholder-preview-id"
-
 # ── Queues ────────────────────────────────────────────────────────────
 
-# Ingest queue: per-system GBFS fetch jobs (enqueued by cron)
+# Single crawl queue: one message = one tile to crawl
 [[queues.producers]]
-queue = "cb-ingest-v2"
-binding = "INGEST_QUEUE"
+queue = "cb-crawl-v3"
+binding = "CRAWL_QUEUE"
 
 [[queues.consumers]]
-queue = "cb-ingest-v2"
-max_batch_size = 10
-max_retries = 3
-dead_letter_queue = "cb-dlq-v2"
-
-# Tile build queue: per-box tile build jobs (enqueued by planner)
-[[queues.producers]]
-queue = "cb-tiles-v2"
-binding = "TILE_QUEUE"
-
-[[queues.consumers]]
-queue = "cb-tiles-v2"
+queue = "cb-crawl-v3"
 max_batch_size = 5
-max_retries = 2
+max_retries = 3
+dead_letter_queue = "cb-dlq-v3"
 
 # ── Cron triggers ─────────────────────────────────────────────────────
 
 [triggers]
 crons = [
-  "*/5 * * * *",     # Every 5 min: enqueue due systems for ingest
-  "*/10 * * * *",    # Every 10 min: run box planner if dirty flag set
-  "0 3 * * *",       # Daily at 03:00 UTC: refresh systems catalog
+  "* * * * *",     # Every minute: modulo enqueue (minute % 5 → ~30 tiles)
+  "0 3 * * *",     # Daily at 03:00 UTC: refresh catalog + replan
 ]

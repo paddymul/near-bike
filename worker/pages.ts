@@ -570,6 +570,115 @@ export function systemsPageHtml(data: SystemsPageData): string {
 </html>`;
 }
 
+// ── Tiles status page ────────────────────────────────────────────────
+
+export interface TilesStatusData {
+  generated_at: string;
+  total_tiles: number;
+  total_systems: number;
+  total_points: number;
+  num_cohorts: number;
+  cycle_minutes: number;
+  tiles: Array<{
+    boxId: string;
+    cohort: number;
+    next_crawl_minute: number;
+    systems_count: number;
+    system_ids: string[];
+    center: { lat: number; lon: number };
+    bbox: { minLat: number; maxLat: number; minLon: number; maxLon: number };
+    has_tile_data: boolean;
+    oldest_station_age: string | null;
+    newest_station_age: string | null;
+  }>;
+}
+
+const TILES_CSS = `
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+.search{margin:0.5rem 0 1rem;padding:0.4rem 0.6rem;width:100%;max-width:400px;font-size:0.95rem;border:1px solid #ccc;border-radius:4px}
+.bbox{font-size:0.75rem;color:#888;white-space:nowrap}
+.center{font-size:0.85rem;white-space:nowrap}
+`;
+
+export function tilesStatusPageHtml(data: TilesStatusData): string {
+  const summaryCards = [
+    card("Tiles", data.total_tiles),
+    card("Systems", data.total_systems),
+    card("Cohorts", data.num_cohorts),
+    card("Cycle", `${data.cycle_minutes}m`),
+  ].join("\n");
+
+  const rows = data.tiles
+    .map((t, i) => {
+      const cohortCls = "";
+      const oldestAge = t.oldest_station_age ?? "\u2014";
+      const newestAge = t.newest_station_age ?? "\u2014";
+      const tileCls = t.has_tile_data ? "" : ' class="warn"';
+
+      return `<tr>
+      <td class="num">${i + 1}</td>
+      <td><span class="mono">${esc(t.boxId)}</span></td>
+      <td class="num${cohortCls}">${t.cohort}</td>
+      <td class="num">:${String(t.next_crawl_minute).padStart(2, "0")}</td>
+      <td class="num">${t.systems_count}</td>
+      <td><span class="center">${t.center.lat.toFixed(2)}, ${t.center.lon.toFixed(2)}</span></td>
+      <td${tileCls}>${t.has_tile_data ? "yes" : "no"}</td>
+      <td>${newestAge}</td>
+      <td>${oldestAge}</td>
+      <td class="mono dim" style="font-size:0.75rem">${t.system_ids.slice(0, 3).map(esc).join(", ")}${t.system_ids.length > 3 ? ` +${t.system_ids.length - 3}` : ""}</td>
+    </tr>`;
+    })
+    .join("\n");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tiles (${data.total_tiles})</title>
+  <style>${CSS}${STATUS_CSS}${TILES_CSS}</style>
+</head>
+<body>
+  <main>
+    <h1>Tile Status</h1>
+    <p class="meta">Generated ${esc(data.generated_at)} | ${data.total_tiles} tiles across ${data.num_cohorts} cohorts (${data.cycle_minutes}-min cycle)</p>
+
+    <div class="cards">${summaryCards}</div>
+
+    <input class="search" type="text" placeholder="Filter by box ID, system ID..." id="q" oninput="filterRows()">
+
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>Box ID</th><th>Cohort</th><th>Next</th>
+          <th>Systems</th><th>Center</th><th>Built</th>
+          <th>Newest</th><th>Oldest</th><th>Systems</th>
+        </tr>
+      </thead>
+      <tbody id="tbody">
+        ${rows}
+      </tbody>
+    </table>
+
+    <p style="margin-top:1rem">
+      <a href="/tiles/status">JSON</a> |
+      <a href="/tiles/status?format=html">HTML</a> |
+      <a href="/ingest/status?format=html">Ingest Status</a> |
+      <a href="/systems/status?format=html">Systems</a> |
+      <a href="/">&larr; Home</a>
+    </p>
+  </main>
+  <script>
+    function filterRows(){
+      const q=document.getElementById("q").value.toLowerCase();
+      const rows=document.getElementById("tbody").getElementsByTagName("tr");
+      for(const r of rows){r.style.display=r.textContent.toLowerCase().includes(q)?"":"none";}
+    }
+  </script>
+</body>
+</html>`;
+}
+
 // ── Error page ──────────────────────────────────────────────────────
 
 export function errorPageHtml(message: string): string {

@@ -1,10 +1,13 @@
 /**
- * Cloudflare Worker entry point.
+ * Cloudflare Worker entry point — tile-based crawl architecture.
+ *
+ * The tile is the only unit of work. One queue message = one tile to crawl.
+ * No per-system scheduling. Modulo cron for deterministic tile rotation.
  *
  * Handles three concerns:
  *   1. HTTP routes — query API, HTML pages, system/station endpoints
- *   2. Cron triggers — enqueue due systems, run planner, refresh catalog
- *   3. Queue consumers — ingest (GBFS fetches) and tile building
+ *   2. Cron triggers — modulo enqueue (every minute), catalog refresh (daily)
+ *   3. Queue consumer — tile crawl (fetch all systems + rebuild tile)
  *
  * Routes:
  *   GET /                              — landing page with geolocation
@@ -13,18 +16,17 @@
  *   GET /api                           — list available routes
  *   GET /systems                       — cached systems catalog
  *   GET /systems/refresh               — re-fetch systems catalog from GitHub
+ *   GET /systems/status                — systems directory (HTML/JSON)
  *   GET /station/:system_id            — fetch full station data for a system
  *   GET /availability/:system_id       — refresh availability for a system
- *   GET /ingest/init                   — seed schedule entries from catalog
- *   GET /ingest/status?n=               — ingest dashboard (HTML for browsers, JSON for API)
- *   GET /ingest/run?sync=true&limit=N  — fetch due systems inline (local dev)
- *   GET /systems/status                — systems directory (HTML for browsers, JSON for API)
- *   GET /planner/run?sync=true         — run planner + build tiles inline (local dev)
+ *   GET /ingest/init                   — run planner + enqueue all tiles (cold start)
+ *   GET /ingest/status?n=              — dashboard (HTML for browsers, JSON for API)
+ *   GET /ingest/run?sync=true&limit=N  — crawl tiles inline (local dev)
+ *   GET /planner/run                   — run planner (daily replan)
  *
  * Crons:
- *   *\/5 * * * *    — every 5 min: enqueue due systems for ingest
- *   *\/10 * * * *   — every 10 min: run planner if dirty
- *   0 3 * * *       — daily: refresh systems catalog
+ *   * * * * *     — every minute: modulo enqueue (minute % 5 → ~30 tiles)
+ *   0 3 * * *     — daily: refresh catalog + replan
  */
 
 import { fetchSystemsCatalog } from "../src/lib/fetch-systems-catalog.js";
@@ -41,46 +43,40 @@ import {
   errorPageHtml,
   ingestStatusPageHtml,
   systemsPageHtml,
+  tilesStatusPageHtml,
   type IngestStatusData,
   type SystemsPageData,
+  type TilesStatusData,
 } from "./pages.js";
+import { runPlanner } from "./planner.js";
+import { handleTileCrawl } from "./tile-crawl.js";
 import {
-  listDueSystems,
-  initializeSchedules,
-  getAllSchedules,
-  putAllSchedules,
-  type KVStore,
-  type ScheduleEntry,
-  type ScheduleMap,
-} from "../src/lib/kv-scheduling.js";
-import { getInterval, getBackoffMs } from "../src/lib/ingest-scheduler.js";
-import { handleIngestMessage, type IngestMessage, type BatchContext } from "./ingest.js";
-import { runPlannerIfDirty, runPlanner, type TileBuildMessage } from "./planner.js";
-import { handleTileBuildMessage, buildSingleTile, rebuildBoxIndex } from "./tile-builder.js";
-import type { MetaBoxAssignment, SystemMeta } from "../src/lib/box-assign-meta.js";
-
-// ── KV keys for batch context ───────────────────────────────────────
-const META_ALL = "meta:all";
-const PLAN_DIRTY = "plan:dirty";
+  getCohortForMinute,
+  DEFAULT_NUM_COHORTS,
+  kvStationKey,
+  kvTileKey,
+  KV_TILE_COHORTS,
+  KV_BOX_INDEX,
+  KV_SYSTEMS_CATALOG,
+  KV_TILE_META_PREFIX,
+  type TileCohortMap,
+  type TileCrawlMessage,
+  type TileMeta,
+} from "../src/lib/tile-scheduling.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
   SystemStationData,
 } from "../src/types/gbfs.js";
 
-// ── KV key conventions ──────────────────────────────────────────────
-
-const KV_SYSTEMS_CATALOG = "systems:catalog";
-const KV_BOX_INDEX = "tile:box-index";
-const kvStationKey = (id: string) => `station:${id}`;
-const kvTileKey = (key: string) => `tile:${key}`;
+// ── Module-level cache for cohort map (persists across requests in isolate)
+let cachedCohorts: TileCohortMap | null = null;
 
 // ── Env bindings ────────────────────────────────────────────────────
 
 export interface Env {
   GBFS_KV: KVNamespace;
-  INGEST_QUEUE: Queue;
-  TILE_QUEUE: Queue;
+  CRAWL_QUEUE: Queue;
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -114,7 +110,6 @@ function html(body: string, status = 200): Response {
 function wantsHtmlResponse(url: URL, request: Request): boolean {
   const explicit = url.searchParams.get("format");
   if (explicit) return explicit === "html";
-  // Browsers send Accept: text/html,... — treat as HTML request
   const accept = request.headers.get("Accept") ?? "";
   return accept.includes("text/html");
 }
@@ -130,20 +125,6 @@ function timeAgo(iso: string): string {
   if (h < 24) return `${h}h ${m % 60}m ago`;
   const d = Math.floor(h / 24);
   return `${d}d ${h % 24}h ago`;
-}
-
-/** Human-readable duration until a future timestamp. */
-function timeUntil(futureMs: number, nowMs: number): string {
-  const ms = futureMs - nowMs;
-  if (ms <= 0) return "now";
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ${m % 60}m`;
-  const d = Math.floor(h / 24);
-  return `${d}d ${h % 24}h`;
 }
 
 /** Find a system by system_id in the catalog. */
@@ -196,13 +177,11 @@ async function handleGetStation(
   kv: KVNamespace,
   systemId: string,
 ): Promise<Response> {
-  // Check for cached station data first
   const cached = await kv.get(kvStationKey(systemId));
   if (cached) {
     return json(JSON.parse(cached));
   }
 
-  // Need to fetch — look up the system in the catalog
   const catalog = await loadCatalog(kv);
   if (!catalog) {
     return jsonError(
@@ -217,8 +196,6 @@ async function handleGetStation(
   }
 
   const data = await fetchStationData(system);
-
-  // Cache in KV (expire after 24h)
   await kv.put(kvStationKey(systemId), JSON.stringify(data), {
     expirationTtl: 86400,
   });
@@ -230,7 +207,6 @@ async function handleGetAvailability(
   kv: KVNamespace,
   systemId: string,
 ): Promise<Response> {
-  // Load cached station data to get the discovery URLs
   const cachedRaw = await kv.get(kvStationKey(systemId));
   if (!cachedRaw) {
     return jsonError(
@@ -264,7 +240,6 @@ async function handleGetNearest(
     return jsonError("k must be between 1 and 100.", 400);
   }
 
-  // Load box-index from KV
   const boxIndexBuf = await kv.get(KV_BOX_INDEX, { type: "arrayBuffer" });
   if (!boxIndexBuf) {
     return jsonError(
@@ -274,7 +249,6 @@ async function handleGetNearest(
   }
   const boxIndex = parseBoxIndex(boxIndexBuf);
 
-  // loadTile reads binary tile data from KV
   const loadTile = async (key: string): Promise<ArrayBuffer | null> => {
     return await kv.get(kvTileKey(key), { type: "arrayBuffer" });
   };
@@ -349,7 +323,7 @@ async function handleNearbyPage(
   );
 }
 
-// ── Ingest management routes ─────────────────────────────────────────
+// ── Init: cold start + planner ──────────────────────────────────────
 
 async function handleIngestInit(env: Env): Promise<Response> {
   const catalog = await loadCatalog(env.GBFS_KV);
@@ -360,14 +334,115 @@ async function handleIngestInit(env: Env): Promise<Response> {
     );
   }
 
-  const kv = env.GBFS_KV as unknown as KVStore;
-  const created = await initializeSchedules(kv, catalog);
+  // Run the planner (creates tile-meta, tile-cohorts, box-index)
+  const result = await runPlanner(env);
+
+  // Enqueue all tiles for initial crawl
+  const cohortsRaw = await env.GBFS_KV.get(KV_TILE_COHORTS);
+  let enqueued = 0;
+  if (cohortsRaw) {
+    const cohorts = JSON.parse(cohortsRaw) as TileCohortMap;
+    for (const boxIds of Object.values(cohorts)) {
+      for (const boxId of boxIds) {
+        await env.CRAWL_QUEUE.send({ boxId } satisfies TileCrawlMessage);
+        enqueued++;
+      }
+    }
+  }
+
+  // Invalidate cached cohorts so next cron picks up new map
+  cachedCohorts = null;
+
   return json({
     ok: true,
     total_systems: catalog.systems.length,
-    created,
+    total_boxes: result.total_boxes,
+    tiles_written: result.tiles_written,
+    enqueued,
   });
 }
+
+async function handlePlannerRun(env: Env, url: URL): Promise<Response> {
+  const sync = url.searchParams.get("sync") === "true";
+
+  const result = await runPlanner(env);
+
+  // Invalidate cached cohorts
+  cachedCohorts = null;
+
+  if (sync) {
+    // In sync mode, also crawl all tiles inline
+    const cohortsRaw = await env.GBFS_KV.get(KV_TILE_COHORTS);
+    let crawled = 0;
+    if (cohortsRaw) {
+      const cohorts = JSON.parse(cohortsRaw) as TileCohortMap;
+      for (const boxIds of Object.values(cohorts)) {
+        for (const boxId of boxIds) {
+          await handleTileCrawl(boxId, env);
+          crawled++;
+        }
+      }
+    }
+
+    // Re-run planner to rebuild box-index with real station data
+    const finalResult = await runPlanner(env);
+
+    return json({
+      ok: true,
+      total_boxes: finalResult.total_boxes,
+      total_systems: finalResult.total_systems,
+      sync: true,
+      tiles_crawled: crawled,
+    });
+  }
+
+  return json({
+    ok: true,
+    total_boxes: result.total_boxes,
+    total_systems: result.total_systems,
+    tiles_written: result.tiles_written,
+  });
+}
+
+// ── Ingest run (sync mode for local dev) ────────────────────────────
+
+async function handleIngestRun(env: Env, url: URL): Promise<Response> {
+  const limit = parseInt(url.searchParams.get("limit") ?? "10", 10);
+
+  // Load cohort map
+  const cohortsRaw = await env.GBFS_KV.get(KV_TILE_COHORTS);
+  if (!cohortsRaw) {
+    return jsonError("No tile-cohorts. Run /ingest/init first.", 400);
+  }
+
+  const cohorts = JSON.parse(cohortsRaw) as TileCohortMap;
+  const allBoxIds = Object.values(cohorts).flat();
+  const batch = allBoxIds.slice(0, limit);
+
+  let fetched = 0;
+  let failed = 0;
+
+  for (const boxId of batch) {
+    try {
+      const result = await handleTileCrawl(boxId, env);
+      if (result.systems_fetched > 0) fetched++;
+      if (result.systems_failed > 0) failed++;
+    } catch {
+      failed++;
+    }
+  }
+
+  return json({
+    ok: true,
+    total_tiles: allBoxIds.length,
+    tiles_crawled: batch.length,
+    tiles_with_success: fetched,
+    tiles_with_failure: failed,
+    limit,
+  });
+}
+
+// ── Ingest status dashboard ─────────────────────────────────────────
 
 async function handleIngestStatus(env: Env, url: URL, request: Request): Promise<Response> {
   const n = Math.min(
@@ -375,137 +450,117 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
     500,
   );
   const wantsHtml = wantsHtmlResponse(url, request);
+  const kv = env.GBFS_KV;
 
-  // Load all schedule entries (single KV read)
-  const kv = env.GBFS_KV as unknown as KVStore;
-  const scheduleMap = await getAllSchedules(kv);
-  const entries: ScheduleEntry[] = Object.values(scheduleMap);
-
-  // Load plan, dirty flag, tile list in parallel
-  const [planRaw, dirtyFlag, tileList] = await Promise.all([
-    env.GBFS_KV.get("plan:boxes"),
-    env.GBFS_KV.get("plan:dirty"),
-    env.GBFS_KV.list({ prefix: "tile:" }),
+  // Load tile-cohorts and tile list in parallel
+  const [cohortsRaw, tileList] = await Promise.all([
+    kv.get(KV_TILE_COHORTS),
+    kv.list({ prefix: "tile:" }),
   ]);
 
-  const plan: MetaBoxAssignment[] = planRaw ? JSON.parse(planRaw) : [];
+  const cohorts: TileCohortMap = cohortsRaw ? JSON.parse(cohortsRaw) : {};
+  const allBoxIds = Object.values(cohorts).flat();
+
   const existingTileKeys = new Set(
     tileList.keys
       .map((k) => k.name)
-      .filter((name) => name !== "tile:box-index"),
+      .filter((name) => name !== KV_BOX_INDEX),
   );
 
   // Tile status
-  const planBoxIds = plan.map((b) => b.boxId);
-  const missingTiles = planBoxIds.filter(
+  const missingTiles = allBoxIds.filter(
     (id) => !existingTileKeys.has(`tile:${id}`),
   );
   const orphanTiles = [...existingTileKeys].filter(
-    (key) => !planBoxIds.includes(key.replace("tile:", "")),
+    (key) => !allBoxIds.includes(key.replace("tile:", "")),
   );
 
-  // Summary counts
-  const enabled = entries.filter((e) => e.enabled).length;
-  const withSuccess = entries.filter((e) => e.last_success_at !== null);
-  const neverFetchedList = entries
-    .filter((e) => e.last_success_at === null)
-    .map((e) => e.system_id);
-  const failing = entries.filter((e) => e.consecutive_fails > 0);
-  const totalConsecutiveFails = failing.reduce(
-    (sum, e) => sum + e.consecutive_fails,
-    0,
-  );
+  // Load tile-meta to get system info per tile (batch read)
+  const tileMetaList = await kv.list({ prefix: KV_TILE_META_PREFIX });
+  const tileMetaKeys = tileMetaList.keys.map((k) => k.name);
 
-  // Recent crawls (newest first)
-  const recentCrawls = entries
-    .filter((e) => e.last_success_at !== null)
-    .sort((a, b) => b.last_success_at!.localeCompare(a.last_success_at!))
-    .slice(0, n)
-    .map((e) => ({
-      system_id: e.system_id,
-      last_success_at: e.last_success_at!,
-      age: timeAgo(e.last_success_at!),
-      host: e.host,
-      consecutive_fails: e.consecutive_fails,
-      last_content_hash: e.last_content_hash,
-    }));
+  // Read tile metas for system info
+  const BATCH = 50;
+  const allTileMetas: TileMeta[] = [];
+  for (let i = 0; i < tileMetaKeys.length; i += BATCH) {
+    const batch = tileMetaKeys.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map((k) => kv.get(k)));
+    for (const raw of results) {
+      if (raw) {
+        allTileMetas.push(JSON.parse(raw) as TileMeta);
+      }
+    }
+  }
 
-  // Oldest crawls (oldest first) — re-filter from entries to avoid sort mutation
-  const oldestCrawls = entries
-    .filter((e) => e.last_success_at !== null)
-    .sort((a, b) => a.last_success_at!.localeCompare(b.last_success_at!))
-    .slice(0, n)
-    .map((e) => ({
-      system_id: e.system_id,
-      last_success_at: e.last_success_at!,
-      age: timeAgo(e.last_success_at!),
-      host: e.host,
-      consecutive_fails: e.consecutive_fails,
-    }));
+  // Collect all system IDs from tile metas
+  const allSystemIds = new Set<string>();
+  for (const meta of allTileMetas) {
+    for (const sys of meta.systems) {
+      allSystemIds.add(sys.system_id);
+    }
+  }
+  const totalSystems = allSystemIds.size;
 
-  // Failing systems (most failures first)
-  const failingSystems = failing
-    .sort((a, b) => b.consecutive_fails - a.consecutive_fails)
-    .map((e) => ({
-      system_id: e.system_id,
-      consecutive_fails: e.consecutive_fails,
-      last_failure_at: e.last_failure_at,
-      last_success_at: e.last_success_at,
-      host: e.host,
-      enabled: e.enabled,
-    }));
+  // Sample station data to get crawl status (read in batches)
+  const recentCrawls: IngestStatusData["recent_crawls"] = [];
+  const neverFetchedIds: string[] = [];
+  let fetchedCount = 0;
 
-  // Upcoming crawl targets: systems not yet due, sorted by next-due time
-  const now = new Date();
-  const nowMs = now.getTime();
-  const upcoming = entries
-    .filter((e) => e.enabled && e.last_success_at !== null)
-    .map((e) => {
-      const intervalS = getInterval(e, now);
-      const lastMs = new Date(e.last_success_at!).getTime();
-      // Account for backoff on failing systems
-      const backoffMs = getBackoffMs(e.consecutive_fails);
-      const nextDueMs = Math.max(
-        lastMs + intervalS * 1000,
-        e.last_failure_at ? new Date(e.last_failure_at).getTime() + backoffMs : 0,
-      );
-      return {
-        system_id: e.system_id,
-        last_success_at: e.last_success_at!,
-        interval_s: intervalS,
-        next_due_at: new Date(nextDueMs).toISOString(),
-        due_in: timeUntil(nextDueMs, nowMs),
-        overdue: nextDueMs <= nowMs,
-        host: e.host,
-      };
-    })
-    .sort((a, b) => a.next_due_at.localeCompare(b.next_due_at))
-    .slice(0, n);
+  const systemIds = [...allSystemIds];
+  for (let i = 0; i < systemIds.length; i += BATCH) {
+    const batch = systemIds.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map((id) => kv.get(kvStationKey(id))),
+    );
+    for (let j = 0; j < batch.length; j++) {
+      const raw = results[j];
+      const sysId = batch[j]!;
+      if (raw) {
+        const data = JSON.parse(raw) as SystemStationData;
+        fetchedCount++;
+        recentCrawls.push({
+          system_id: sysId,
+          last_success_at: data.fetched_at,
+          age: timeAgo(data.fetched_at),
+          host: null,
+          consecutive_fails: 0,
+          last_content_hash: null,
+        });
+      } else {
+        neverFetchedIds.push(sysId);
+      }
+    }
+  }
+
+  // Sort recent crawls by time
+  recentCrawls.sort((a, b) => b.last_success_at.localeCompare(a.last_success_at));
 
   const data: IngestStatusData = {
     generated_at: new Date().toISOString(),
     n,
     summary: {
-      total_systems: entries.length,
-      enabled,
-      disabled: entries.length - enabled,
-      with_successful_crawl: withSuccess.length,
-      never_fetched: neverFetchedList.length,
-      currently_failing: failing.length,
-      total_consecutive_fails: totalConsecutiveFails,
-      plan_dirty: dirtyFlag === "1",
+      total_systems: totalSystems,
+      enabled: totalSystems,
+      disabled: 0,
+      with_successful_crawl: fetchedCount,
+      never_fetched: neverFetchedIds.length,
+      currently_failing: 0,
+      total_consecutive_fails: 0,
+      plan_dirty: false,
     },
     tiles: {
-      plan_boxes: plan.length,
+      plan_boxes: allBoxIds.length,
       existing_tiles: existingTileKeys.size,
       missing_tiles: missingTiles,
       orphan_tiles: orphanTiles,
     },
-    recent_crawls: recentCrawls,
-    oldest_crawls: oldestCrawls,
-    failing_systems: failingSystems,
-    never_fetched: neverFetchedList,
-    upcoming_crawls: upcoming,
+    recent_crawls: recentCrawls.slice(0, n),
+    oldest_crawls: [...recentCrawls]
+      .sort((a, b) => a.last_success_at.localeCompare(b.last_success_at))
+      .slice(0, n),
+    failing_systems: [],
+    never_fetched: neverFetchedIds,
+    upcoming_crawls: [],
   };
 
   if (wantsHtml) {
@@ -518,8 +573,9 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
 
 async function handleSystemsStatus(env: Env, url: URL, request: Request): Promise<Response> {
   const wantsHtml = wantsHtmlResponse(url, request);
+  const kv = env.GBFS_KV;
 
-  const catalog = await loadCatalog(env.GBFS_KV);
+  const catalog = await loadCatalog(kv);
   if (!catalog) {
     return jsonError(
       "Systems catalog not yet fetched. Hit /systems/refresh first.",
@@ -527,272 +583,252 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     );
   }
 
-  // Build a lookup map: system_id → GbfsSystem
-  const catalogMap = new Map<string, (typeof catalog.systems)[0]>();
+  const catalogMap = new Map<string, GbfsSystem>();
   for (const sys of catalog.systems) {
     catalogMap.set(sys.system_id, sys);
   }
 
-  // Load schedule entries (single KV read)
-  const kv = env.GBFS_KV as unknown as KVStore;
-  const allSchedules = await getAllSchedules(kv);
-  const systemIds = Object.keys(allSchedules);
-  const scheduleMap = new Map<string, ScheduleEntry>(
-    Object.entries(allSchedules),
-  );
+  // Sample station data for crawl status (batch reads)
+  const systemIds = [...catalogMap.keys()];
+  const stationDataMap = new Map<string, SystemStationData>();
+  const BATCH = 50;
 
-  // Load all meta entries from single KV key (1 read)
-  const metaRaw = await env.GBFS_KV.get("meta:all");
-  const metaMap = new Map<string, SystemMeta>(
-    metaRaw ? Object.entries(JSON.parse(metaRaw) as Record<string, SystemMeta>) : [],
-  );
-
-  // Use the union of catalog + schedule IDs to cover everything
-  const allIds = new Set([...catalogMap.keys(), ...systemIds]);
+  for (let i = 0; i < systemIds.length; i += BATCH) {
+    const batch = systemIds.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map((id) => kv.get(kvStationKey(id))),
+    );
+    for (let j = 0; j < batch.length; j++) {
+      if (results[j]) {
+        stationDataMap.set(batch[j]!, JSON.parse(results[j]!) as SystemStationData);
+      }
+    }
+  }
 
   let crawled = 0;
   let neverFetched = 0;
-  let failing = 0;
 
   const systems: SystemsPageData["systems"] = [];
 
-  for (const id of allIds) {
-    const cat = catalogMap.get(id);
-    const sched = scheduleMap.get(id);
-    const meta = metaMap.get(id);
-
-    const lastSuccess = sched?.last_success_at ?? null;
-    const lastFailure = sched?.last_failure_at ?? null;
+  for (const [id, cat] of catalogMap) {
+    const data = stationDataMap.get(id);
+    const lastSuccess = data?.fetched_at ?? null;
 
     if (lastSuccess) crawled++;
     else neverFetched++;
-    if (sched && sched.consecutive_fails > 0) failing++;
 
-    systems.push({
-      system_id: id,
-      name: cat?.name ?? id,
-      location: cat?.location ?? "",
-      country_code: cat?.country_code ?? "",
-      lat: meta?.centroid.lat ?? null,
-      lon: meta?.centroid.lon ?? null,
-      last_success_at: lastSuccess,
-      last_success_age: lastSuccess ? timeAgo(lastSuccess) : null,
-      last_failure_at: lastFailure,
-      last_failure_age: lastFailure ? timeAgo(lastFailure) : null,
-      station_count: meta?.station_count ?? null,
-      bike_count: meta?.bike_count ?? null,
-      consecutive_fails: sched?.consecutive_fails ?? 0,
-      enabled: sched?.enabled ?? true,
-    });
-  }
+    let stationCount: number | null = null;
+    let bikeCount: number | null = null;
+    let lat: number | null = null;
+    let lon: number | null = null;
 
-  // Sort alphabetically by name
-  systems.sort((a, b) => a.name.localeCompare(b.name));
+    if (data) {
+      const stations = data.station_information?.data?.stations;
+      stationCount = stations?.length ?? 0;
+      bikeCount = (data.free_bike_status?.data?.bikes ?? []).length;
 
-  const data: SystemsPageData = {
-    generated_at: new Date().toISOString(),
-    total: systems.length,
-    crawled,
-    never_fetched: neverFetched,
-    failing,
-    systems,
-  };
-
-  if (wantsHtml) {
-    return html(systemsPageHtml(data));
-  }
-  return json(data);
-}
-
-async function handlePlannerRun(env: Env, url: URL): Promise<Response> {
-  const sync = url.searchParams.get("sync") === "true";
-
-  const result = await runPlanner(env);
-
-  if (sync && result.changed.length > 0) {
-    // Build tiles inline instead of relying on queue consumers
-    let tilesBuilt = 0;
-    for (const box of result.changed) {
-      await buildSingleTile(box.boxId, box.system_ids, env);
-      tilesBuilt++;
-    }
-    await rebuildBoxIndex(env);
-
-    return json({
-      ok: true,
-      total_boxes: result.total_boxes,
-      changed_boxes: result.changed_boxes,
-      total_systems: result.total_systems,
-      sync: true,
-      tiles_built: tilesBuilt,
-    });
-  }
-
-  return json({
-    ok: true,
-    total_boxes: result.total_boxes,
-    changed_boxes: result.changed_boxes,
-    total_systems: result.total_systems,
-  });
-}
-
-/**
- * One-time migration: consolidate individual meta:{id} keys into meta:all.
- * Uses KV.list() (1 subrequest per page of 1000) + batch reads.
- * Safe to re-run — merges into existing meta:all.
- */
-async function handleMigrateMeta(env: Env): Promise<Response> {
-  const kv = env.GBFS_KV;
-
-  // Load existing meta:all (if any)
-  const existingRaw = await kv.get("meta:all");
-  const metaMap: Record<string, unknown> = existingRaw ? JSON.parse(existingRaw) : {};
-
-  // List individual meta: keys (excluding meta:all)
-  let migrated = 0;
-  let cursor: string | undefined;
-  do {
-    const result = await kv.list({ prefix: "meta:", cursor });
-    const keys = result.keys
-      .map((k) => k.name)
-      .filter((name) => name !== "meta:all");
-
-    // Read values in batches of 50
-    for (let i = 0; i < keys.length; i += 50) {
-      const batch = keys.slice(i, i + 50);
-      const values = await Promise.all(batch.map((k) => kv.get(k)));
-      for (let j = 0; j < batch.length; j++) {
-        if (values[j]) {
-          const systemId = batch[j].slice(5); // strip "meta:" prefix
-          metaMap[systemId] = JSON.parse(values[j]!);
-          migrated++;
+      if (stations && stations.length > 0) {
+        let sumLat = 0, sumLon = 0, count = 0;
+        for (const s of stations) {
+          const sLat = Number(s.lat);
+          const sLon = Number(s.lon);
+          if (isFinite(sLat) && isFinite(sLon)) {
+            sumLat += sLat;
+            sumLon += sLon;
+            count++;
+          }
+        }
+        if (count > 0) {
+          lat = sumLat / count;
+          lon = sumLon / count;
         }
       }
     }
 
-    cursor = result.list_complete ? undefined : result.cursor;
-  } while (cursor);
-
-  // Write consolidated meta:all
-  await kv.put("meta:all", JSON.stringify(metaMap));
-
-  return json({
-    ok: true,
-    migrated,
-    total_in_meta_all: Object.keys(metaMap).length,
-  });
-}
-
-async function handleIngestRun(env: Env, url: URL): Promise<Response> {
-  const limit = parseInt(url.searchParams.get("limit") ?? "10", 10);
-
-  const catalog = await loadCatalog(env.GBFS_KV);
-  if (!catalog) {
-    return jsonError("No systems catalog. Call /systems/refresh first.", 400);
+    systems.push({
+      system_id: id,
+      name: cat.name ?? id,
+      location: cat.location ?? "",
+      country_code: cat.country_code ?? "",
+      lat,
+      lon,
+      last_success_at: lastSuccess,
+      last_success_age: lastSuccess ? timeAgo(lastSuccess) : null,
+      last_failure_at: null,
+      last_failure_age: null,
+      station_count: stationCount,
+      bike_count: bikeCount,
+      consecutive_fails: 0,
+      enabled: true,
+    });
   }
 
-  const kv = env.GBFS_KV as unknown as KVStore;
-  const now = new Date();
-  const due = await listDueSystems(kv, now);
+  systems.sort((a, b) => a.name.localeCompare(b.name));
 
-  // Split into never-fetched and existing, then allocate slots to each.
-  // At most half the batch goes to never-fetched systems so existing
-  // systems still get re-crawled (avoids starvation when many are new).
-  // Unused slots from one group spill into the other.
-  const neverFetched = due
-    .filter((e) => e.last_success_at === null)
-    .sort((a, b) => a.priority - b.priority);
-  const existing = due
-    .filter((e) => e.last_success_at !== null)
-    .sort((a, b) => a.priority - b.priority);
-
-  const maxNew = Math.ceil(limit / 2);
-  const newSlice = neverFetched.slice(0, maxNew);
-  const existSlice = existing.slice(0, limit - newSlice.length);
-  // If existing didn't fill its slots, give remaining to never-fetched
-  const batch = [
-    ...newSlice,
-    ...existSlice,
-    ...neverFetched.slice(newSlice.length, limit - newSlice.length - existSlice.length),
-  ].slice(0, limit);
-  const neverFetchedInBatch = batch.filter(
-    (e) => e.last_success_at === null,
-  ).length;
-
-  // Pre-load shared state for the batch (same pattern as queue handler)
-  const [scheduleMap, metaRaw, dirtyRaw] = await Promise.all([
-    getAllSchedules(kv),
-    env.GBFS_KV.get(META_ALL),
-    env.GBFS_KV.get(PLAN_DIRTY),
-  ]);
-
-  const ctx: BatchContext = {
-    scheduleMap,
-    metaMap: metaRaw ? (JSON.parse(metaRaw) as Record<string, SystemMeta>) : {},
-    planDirty: dirtyRaw === "1",
+  const pageData: SystemsPageData = {
+    generated_at: new Date().toISOString(),
+    total: systems.length,
+    crawled,
+    never_fetched: neverFetched,
+    failing: 0,
+    systems,
   };
 
-  const wasDirtyBefore = ctx.planDirty;
-  let fetched = 0;
-  let failed = 0;
+  if (wantsHtml) {
+    return html(systemsPageHtml(pageData));
+  }
+  return json(pageData);
+}
 
-  for (const entry of batch) {
-    const system = findSystem(catalog, entry.system_id);
-    if (!system) continue;
+// ── Tiles status page ────────────────────────────────────────────────
 
-    const msg: IngestMessage = {
-      system_id: entry.system_id,
-      auto_discovery_url: system.auto_discovery_url,
-      system,
-    };
+async function handleTilesStatus(env: Env, url: URL, request: Request): Promise<Response> {
+  const wantsHtml = wantsHtmlResponse(url, request);
+  const kv = env.GBFS_KV;
 
-    try {
-      await handleIngestMessage(msg, env, ctx);
-      fetched++;
-    } catch {
-      failed++;
+  // Load tile-cohorts and tile list in parallel
+  const [cohortsRaw, tileList, tileMetaList] = await Promise.all([
+    kv.get(KV_TILE_COHORTS),
+    kv.list({ prefix: "tile:" }),
+    kv.list({ prefix: KV_TILE_META_PREFIX }),
+  ]);
+
+  const cohorts: TileCohortMap = cohortsRaw ? JSON.parse(cohortsRaw) : {};
+  const numCohorts = Object.keys(cohorts).length || DEFAULT_NUM_COHORTS;
+
+  // Build boxId → cohort lookup
+  const boxCohort = new Map<string, number>();
+  for (const [cohortStr, boxIds] of Object.entries(cohorts)) {
+    const cohort = Number(cohortStr);
+    for (const boxId of boxIds) {
+      boxCohort.set(boxId, cohort);
     }
   }
 
-  // Write shared state back to KV
-  await Promise.all([
-    putAllSchedules(kv, ctx.scheduleMap),
-    env.GBFS_KV.put(META_ALL, JSON.stringify(ctx.metaMap)),
-    ...(ctx.planDirty && !wasDirtyBefore
-      ? [env.GBFS_KV.put(PLAN_DIRTY, "1")]
-      : []),
-  ]);
+  // Existing tile binary data
+  const existingTiles = new Set(
+    tileList.keys
+      .map((k) => k.name)
+      .filter((name) => name !== KV_BOX_INDEX)
+      .map((name) => name.replace("tile:", "")),
+  );
 
-  return json({
-    ok: true,
-    due_systems: due.length,
-    fetched,
-    failed,
-    limit,
-    never_fetched_in_batch: neverFetchedInBatch,
-  });
+  // Read tile metas in batches
+  const tileMetaKeys = tileMetaList.keys.map((k) => k.name);
+  const BATCH = 50;
+  const allTileMetas: TileMeta[] = [];
+  for (let i = 0; i < tileMetaKeys.length; i += BATCH) {
+    const batch = tileMetaKeys.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map((k) => kv.get(k)));
+    for (const raw of results) {
+      if (raw) allTileMetas.push(JSON.parse(raw) as TileMeta);
+    }
+  }
+
+  // Collect all system IDs and read station data for ages
+  const allSystemIds = new Set<string>();
+  for (const meta of allTileMetas) {
+    for (const sys of meta.systems) allSystemIds.add(sys.system_id);
+  }
+
+  const stationAges = new Map<string, string>(); // system_id → fetched_at
+  const systemIds = [...allSystemIds];
+  for (let i = 0; i < systemIds.length; i += BATCH) {
+    const batch = systemIds.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map((id) => kv.get(kvStationKey(id))),
+    );
+    for (let j = 0; j < batch.length; j++) {
+      if (results[j]) {
+        const data = JSON.parse(results[j]!) as SystemStationData;
+        stationAges.set(batch[j]!, data.fetched_at);
+      }
+    }
+  }
+
+  // Compute next crawl minute for each cohort
+  const currentMinute = new Date().getMinutes();
+
+  function nextCrawlMinute(cohort: number): number {
+    // Find the next minute >= currentMinute where minute % numCohorts === cohort
+    for (let m = currentMinute; m < currentMinute + 60; m++) {
+      if (getCohortForMinute(m, numCohorts) === cohort) {
+        return m % 60;
+      }
+    }
+    return cohort; // fallback
+  }
+
+  // Build tile entries
+  let totalSystems = 0;
+  const tiles: TilesStatusData["tiles"] = allTileMetas
+    .map((meta) => {
+      const cohort = boxCohort.get(meta.boxId) ?? -1;
+      const sysIds = meta.systems.map((s) => s.system_id);
+      totalSystems += sysIds.length;
+
+      // Compute oldest/newest station age from this tile's systems
+      let oldest: string | null = null;
+      let newest: string | null = null;
+      for (const sId of sysIds) {
+        const fetchedAt = stationAges.get(sId);
+        if (fetchedAt) {
+          if (!oldest || fetchedAt < oldest) oldest = fetchedAt;
+          if (!newest || fetchedAt > newest) newest = fetchedAt;
+        }
+      }
+
+      return {
+        boxId: meta.boxId,
+        cohort,
+        next_crawl_minute: cohort >= 0 ? nextCrawlMinute(cohort) : -1,
+        systems_count: sysIds.length,
+        system_ids: sysIds,
+        center: meta.center,
+        bbox: meta.bbox,
+        has_tile_data: existingTiles.has(meta.boxId),
+        oldest_station_age: oldest ? timeAgo(oldest) : null,
+        newest_station_age: newest ? timeAgo(newest) : null,
+      };
+    })
+    .sort((a, b) => a.cohort - b.cohort || a.boxId.localeCompare(b.boxId));
+
+  const data: TilesStatusData = {
+    generated_at: new Date().toISOString(),
+    total_tiles: tiles.length,
+    total_systems: totalSystems,
+    total_points: 0, // would require reading binary tiles, skip for efficiency
+    num_cohorts: numCohorts,
+    cycle_minutes: numCohorts,
+    tiles,
+  };
+
+  if (wantsHtml) {
+    return html(tilesStatusPageHtml(data));
+  }
+  return json(data);
 }
 
-// ── Cron: enqueue due systems ────────────────────────────────────────
+// ── Cron: modulo tile enqueue ───────────────────────────────────────
 
-async function enqueueDueSystems(env: Env): Promise<void> {
-  const kv = env.GBFS_KV as unknown as KVStore;
-  const catalog = await loadCatalog(env.GBFS_KV);
-  if (!catalog) return;
+async function enqueueTileCohort(env: Env): Promise<void> {
+  // Load cohort map (cached in module scope for isolate reuse)
+  if (!cachedCohorts) {
+    const raw = await env.GBFS_KV.get(KV_TILE_COHORTS);
+    if (!raw) return; // No cohorts yet — init hasn't run
+    cachedCohorts = JSON.parse(raw) as TileCohortMap;
+  }
 
-  const now = new Date();
-  const due = await listDueSystems(kv, now);
+  const minute = new Date().getMinutes();
+  const numCohorts = Object.keys(cachedCohorts).length;
+  if (numCohorts === 0) return;
 
-  for (const entry of due) {
-    const system = findSystem(catalog, entry.system_id);
-    if (!system) continue;
+  const cohort = getCohortForMinute(minute, numCohorts);
+  const boxIds = cachedCohorts[cohort];
+  if (!boxIds || boxIds.length === 0) return;
 
-    const msg: IngestMessage = {
-      system_id: entry.system_id,
-      auto_discovery_url: system.auto_discovery_url,
-      system,
-    };
-    await env.INGEST_QUEUE.send(msg);
+  for (const boxId of boxIds) {
+    await env.CRAWL_QUEUE.send({ boxId } satisfies TileCrawlMessage);
   }
 }
 
@@ -807,12 +843,12 @@ function matchRoute(
   if (pathname === "/systems") return { handler: "getSystems" };
   if (pathname === "/systems/refresh") return { handler: "refreshSystems" };
   if (pathname === "/systems/status") return { handler: "systemsStatus" };
+  if (pathname === "/tiles/status") return { handler: "tilesStatus" };
   if (pathname === "/nearest") return { handler: "getNearest" };
   if (pathname === "/ingest/init") return { handler: "ingestInit" };
   if (pathname === "/ingest/status") return { handler: "ingestStatus" };
   if (pathname === "/ingest/run") return { handler: "ingestRun" };
   if (pathname === "/planner/run") return { handler: "plannerRun" };
-  if (pathname === "/migrate/meta") return { handler: "migrateMeta" };
 
   const stationMatch = pathname.match(/^\/station\/([^/]+)$/);
   if (stationMatch) return { handler: "getStation", param: stationMatch[1] };
@@ -864,6 +900,7 @@ export default {
             "GET /systems",
             "GET /systems/refresh",
             "GET /systems/status",
+            "GET /tiles/status",
             "GET /station/:system_id",
             "GET /availability/:system_id",
             "GET /nearest?lat=&lon=&k=",
@@ -879,6 +916,8 @@ export default {
         return handleRefreshSystems(env.GBFS_KV);
       case "systemsStatus":
         return handleSystemsStatus(env, url, request);
+      case "tilesStatus":
+        return handleTilesStatus(env, url, request);
       case "getStation":
         return handleGetStation(env.GBFS_KV, route.param!);
       case "getAvailability":
@@ -893,8 +932,6 @@ export default {
         return handleIngestRun(env, url);
       case "plannerRun":
         return handlePlannerRun(env, url);
-      case "migrateMeta":
-        return handleMigrateMeta(env);
       default:
         return jsonError("Not found", 404);
     }
@@ -906,84 +943,27 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     if (event.cron === "0 3 * * *") {
-      // Daily: refresh systems catalog
-      ctx.waitUntil(refreshCatalog(env.GBFS_KV));
-    } else if (event.cron === "*/10 * * * *") {
-      // Every 10 min: run planner if dirty
-      ctx.waitUntil(runPlannerIfDirty(env));
+      // Daily: refresh catalog + replan
+      ctx.waitUntil(
+        (async () => {
+          await refreshCatalog(env.GBFS_KV);
+          await runPlanner(env);
+          cachedCohorts = null; // Invalidate so next cron picks up new map
+        })(),
+      );
     } else {
-      // Every 5 min: enqueue due systems
-      ctx.waitUntil(enqueueDueSystems(env));
+      // Every minute: enqueue tile cohort
+      ctx.waitUntil(enqueueTileCohort(env));
     }
   },
 
   async queue(
-    batch: MessageBatch<IngestMessage | TileBuildMessage>,
+    batch: MessageBatch<TileCrawlMessage>,
     env: Env,
   ): Promise<void> {
-    // Separate ingest messages from tile build messages
-    const ingestMsgs: Array<{ msg: Message<IngestMessage>; body: IngestMessage }> = [];
-    const tileMsgs: Array<{ msg: Message<TileBuildMessage>; body: TileBuildMessage }> = [];
-
     for (const msg of batch.messages) {
-      const body = msg.body;
-      if ("auto_discovery_url" in body) {
-        ingestMsgs.push({ msg: msg as Message<IngestMessage>, body: body as IngestMessage });
-      } else if ("system_ids" in body) {
-        tileMsgs.push({ msg: msg as Message<TileBuildMessage>, body: body as TileBuildMessage });
-      } else {
-        msg.ack(); // Unknown message type — discard
-      }
-    }
-
-    // ── Batched ingest processing ─────────────────────────────────
-    // Load shared state once for the entire batch (3 KV reads),
-    // process all messages (mutating in-memory maps), then write
-    // back once (up to 3 KV writes). This replaces 4N reads + 4N
-    // writes with 3 reads + 3 writes per batch.
-    if (ingestMsgs.length > 0) {
-      const kv = env.GBFS_KV as unknown as KVStore;
-
-      // Load shared state in parallel (3 KV reads)
-      const [scheduleMap, metaRaw, dirtyRaw] = await Promise.all([
-        getAllSchedules(kv),
-        env.GBFS_KV.get(META_ALL),
-        env.GBFS_KV.get(PLAN_DIRTY),
-      ]);
-
-      const ctx: BatchContext = {
-        scheduleMap,
-        metaMap: metaRaw ? (JSON.parse(metaRaw) as Record<string, SystemMeta>) : {},
-        planDirty: dirtyRaw === "1",
-      };
-
-      const wasDirtyBefore = ctx.planDirty;
-
-      // Process each ingest message, mutating ctx in-place
-      for (const { msg, body } of ingestMsgs) {
-        try {
-          await handleIngestMessage(body, env, ctx);
-          msg.ack();
-        } catch {
-          msg.retry();
-        }
-      }
-
-      // Write shared state back to KV (up to 3 KV writes)
-      await Promise.all([
-        putAllSchedules(kv, ctx.scheduleMap),
-        env.GBFS_KV.put(META_ALL, JSON.stringify(ctx.metaMap)),
-        // Only write plan:dirty if it changed from false → true
-        ...(ctx.planDirty && !wasDirtyBefore
-          ? [env.GBFS_KV.put(PLAN_DIRTY, "1")]
-          : []),
-      ]);
-    }
-
-    // ── Tile build processing (no batching needed — low volume) ───
-    for (const { msg, body } of tileMsgs) {
       try {
-        await handleTileBuildMessage(body, env);
+        await handleTileCrawl(msg.body.boxId, env);
         msg.ack();
       } catch {
         msg.retry();

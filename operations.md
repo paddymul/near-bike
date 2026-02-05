@@ -2,6 +2,16 @@
 
 How to run, monitor, and operate closest-bike.
 
+## Architecture
+
+Tile-based crawl architecture. The **tile** is the only unit of work:
+
+1. **Cron** (every minute): picks a cohort of ~10 tiles via `minute % 15`, enqueues them
+2. **Queue consumer**: fetches all systems in a tile, rebuilds the KDBush spatial index inline
+3. **Planner** (daily): reads catalog + station data, runs box assignment, writes tile metadata + cohort map
+
+No per-system scheduling. No shared blobs. Each tile is fully independent.
+
 ## Running locally
 
 ### Prerequisites
@@ -21,22 +31,23 @@ pnpm exec wrangler dev --port 8787 --test-scheduled
 
 Queues don't process in `wrangler dev`, so use `?sync=true` routes to run the pipeline inline.
 
-### Seed data and build tiles
+### Cold start: seed data and build tiles
 
 ```bash
-# Seed the catalog and scheduling state (safe to re-run — neither deletes data)
-#   /systems/refresh  — overwrites only the systems:catalog key
-#   /ingest/init      — creates schedule entries for NEW systems only, skips existing ones
+# 1. Fetch the GBFS systems catalog
 curl http://localhost:8787/systems/refresh
+
+# 2. Run planner (creates tile-meta, cohorts, box-index) + enqueue all tiles
 curl http://localhost:8787/ingest/init
 
-# Fetch 50 systems inline (no queue needed)
+# 3. Crawl tiles inline (no queue needed in dev)
+#    limit=50 crawls 50 tiles; use a higher number for more coverage
 curl "http://localhost:8787/ingest/run?sync=true&limit=50"
 
-# Run planner + build tiles inline
+# 4. Re-run planner to rebuild box-index with real station data + crawl all tiles
 curl "http://localhost:8787/planner/run?sync=true"
 
-# Now queries work
+# 5. Now queries work
 curl "http://localhost:8787/nearest?lat=40.710052&lon=-74.018830&k=5"
 
 # Or open the HTML UI
@@ -48,9 +59,8 @@ open "http://localhost:8787/nearby?lat=53.3498&lon=-6.2603"
 The `--test-scheduled` flag exposes a `/__scheduled` endpoint:
 
 ```bash
-curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"           # enqueue due systems
-curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"        # run planner
-curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"           # catalog refresh
+curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"           # modulo enqueue
+curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"           # catalog refresh + replan
 ```
 
 Note: cron triggers enqueue to queues which don't process locally — the `?sync=true` routes above are the practical way to test end-to-end.
@@ -95,13 +105,11 @@ Tests use fixture files in `src/test/fixtures/` with mock `fetch` — no network
 
 The ingest status page (`/ingest/status`) shows:
 
-- **Summary**: total systems, enabled, crawled, never-fetched, currently failing
-- **Plan dirty**: whether station geometry has changed and tiles need rebuilding
-- **Tiles N/M**: how many tiles exist vs how many the plan expects (highlights missing/orphan tiles)
+- **Summary**: total systems, crawled, never-fetched
+- **Tiles N/M**: how many tiles exist vs how many the cohort map expects (highlights missing/orphan tiles)
 - **Recent crawls**: the N most recently successful fetches with age
 - **Oldest crawls**: the N oldest successful fetches (stale systems)
-- **Failing systems**: sorted by consecutive failure count, with last success/failure times
-- **Never-fetched systems**: systems with schedule entries but no successful crawl yet
+- **Never-fetched systems**: systems in tile-meta but no station data in KV yet
 
 ### Systems directory
 
@@ -109,19 +117,15 @@ The systems page (`/systems/status?format=html`) lists every GBFS system with:
 
 - System name, location, country code
 - Station count and bike count
-- Last success/failure times with human-readable age
-- Consecutive failure count
-- Enabled/disabled status
+- Last fetch time with human-readable age
 
 ### Key health indicators
 
 | Indicator | Healthy | Unhealthy |
 |---|---|---|
 | Never-fetched count | 0 or decreasing | Large or growing |
-| Failing count | 0 or low single digits | Dozens+ or climbing |
-| Plan dirty | `false` (or `true` briefly) | `true` for extended periods |
 | Tiles N/M | N = M | N < M (missing tiles) |
-| Oldest crawl age | < 1 hour | > 24 hours |
+| Oldest crawl age | < 20 minutes | > 1 hour |
 
 ---
 
@@ -129,21 +133,19 @@ The systems page (`/systems/status?format=html`) lists every GBFS system with:
 
 ### Cron triggers
 
-Three scheduled triggers run the pipeline automatically:
+Two scheduled triggers run the pipeline:
 
 | Schedule | Handler | Purpose |
 |---|---|---|
-| `* * * * *` | `enqueueDueSystems` | Every minute: enqueue systems that are due for a fetch |
-| `*/10 * * * *` | `runPlannerIfDirty` | Every 10 min: recalculate box assignments if station data changed |
-| `0 3 * * *` | `refreshCatalog` | Daily at 03:00 UTC: re-fetch the GBFS systems catalog |
+| `* * * * *` | `enqueueTileCohort` | Every minute: `minute % 15` → enqueue ~10 tiles |
+| `0 3 * * *` | `refreshCatalog + runPlanner` | Daily at 03:00 UTC: re-fetch catalog, recompute tile assignments |
 
 ### Queues
 
 | Queue | Batch size | Retries | Purpose |
 |---|---|---|---|
-| `closest-bike-ingest` | 10 | 3 | Per-system GBFS fetches |
-| `closest-bike-tiles` | 5 | 2 | Per-box tile builds |
-| `closest-bike-dlq` | — | — | Dead letter queue for permanently failed messages |
+| `cb-crawl-v3` | 5 | 3 | Per-tile crawl: fetch all systems + rebuild tile |
+| `cb-dlq-v3` | — | — | Dead letter queue for permanently failed messages |
 
 Monitor queue depth and error rates in the Cloudflare dashboard under **Workers & Pages > Queues**.
 
@@ -151,19 +153,26 @@ Monitor queue depth and error rates in the Cloudflare dashboard under **Workers 
 
 All state lives in the `GBFS_KV` namespace. Key layout:
 
-| Key pattern | Contents | Size |
-|---|---|---|
-| `systems:catalog` | Full systems catalog JSON | ~500 KB |
-| `schedule:index` | List of all system IDs | ~50 KB |
-| `schedule:{system_id}` | Per-system schedule + backoff state | ~200 bytes each |
-| `meta:{system_id}` | System bbox, centroid, point count | ~100 bytes each |
-| `station:{system_id}` | Full GBFS station data | varies |
-| `plan:boxes` | Box assignment plan (boxId → system_ids) | ~50 KB |
-| `plan:dirty` | Flag: `"true"` when station data changed | tiny |
-| `tile:{boxId}` | Binary KDBush tile | ~300-600 KB each |
-| `tile:box-index` | Box routing index | ~5 KB |
+| Key pattern | Contents | Written by | Read by |
+|---|---|---|---|
+| `systems:catalog` | Full GBFS catalog (~500 KB) | daily cron | planner |
+| `tile-meta:{boxId}` | Crawl manifest: system URLs + bbox (~2-4 KB each) | planner | queue consumer |
+| `tile-cohorts` | Modulo scheduling map: cohort → boxIds (~3 KB) | planner | cron (cached in module) |
+| `station:{system_id}` | Cached GBFS station data (varies) | queue consumer | queue consumer |
+| `tile:{boxId}` | Binary KDBush spatial index (~300-600 KB each) | queue consumer | `/nearest` queries |
+| `tile:box-index` | Master routing index (~5 KB) | planner | `/nearest` queries |
 
-Monitor KV read/write counts and storage in the Cloudflare dashboard under **Workers & Pages > KV**.
+### KV operations per cycle
+
+With ~149 tiles and 15 cohorts (~10 tiles/minute, 2 batches/minute):
+
+| Operation | Reads | Writes |
+|---|---|---|
+| Cron | 0 (cached) | 0 |
+| Per tile: 1 tile-meta + ~8 station reads | 9 | — |
+| Per tile: ~8 station writes + 1 tile write | — | 9 |
+| **Per minute (~10 tiles)** | **~90** | **~90** |
+| **Per 15-min cycle** | **~1,350** | **~1,350** |
 
 ### Cloudflare dashboard checklist
 
@@ -176,33 +185,34 @@ Monitor KV read/write counts and storage in the Cloudflare dashboard under **Wor
 ### Manual operations
 
 ```bash
-# Force the planner to run (instead of waiting for cron)
+# Force the planner to run (recompute tile assignments)
 curl https://<your-worker>.workers.dev/planner/run
 
 # Refresh the systems catalog on demand
 curl https://<your-worker>.workers.dev/systems/refresh
 
-# Re-initialize schedules (e.g., after catalog changes — only adds NEW systems)
+# Re-initialize (replan + enqueue all tiles for crawl)
 curl https://<your-worker>.workers.dev/ingest/init
 ```
 
 ### Troubleshooting
 
-**Tiles not building**: Check if `plan:dirty` is stuck at `false` — this means no station geometry changes were detected. Force a planner run with `/planner/run`. Check the DLQ for failed tile build messages.
+**Tiles not building**: Check `/ingest/status` for missing tiles. Force a planner run with `/planner/run`. Check the DLQ for failed crawl messages.
 
-**Systems stuck in failing state**: Check `/ingest/status` for the failing systems list. Consecutive failures trigger exponential backoff (doubles each failure, max 1 hour). The system will recover automatically once the upstream GBFS feed starts responding.
+**Never-fetched count not decreasing**: The modulo cron cycles through all tiles every 15 minutes. If systems stay unfetched, check queue throughput — the crawl queue may be backed up, or many upstream feeds may be unreachable.
 
-**Never-fetched count not decreasing**: The every-minute cron prioritises never-fetched systems. If the count stays high, check queue throughput — the ingest queue may be backed up, or many upstream feeds may be unreachable.
+**Stale data**: Check the "oldest crawls" section of `/ingest/status`. If many systems haven't been fetched in > 20 minutes, the cron trigger may not be firing — verify in the Cloudflare dashboard under Triggers.
 
-**Stale data**: Check the "oldest crawls" section of `/ingest/status`. If many systems haven't been fetched in hours, the cron trigger may not be firing — verify in the Cloudflare dashboard under Triggers.
+**Adjusting crawl interval**: Change the number of cohorts in `tile-scheduling.ts` (`DEFAULT_NUM_COHORTS`). 5 cohorts = 5 min cycle, 15 cohorts = 15 min cycle, etc.
 
 ---
 
 ## Glossary
 
-- **Plan Dirty** — Flag set when a system's `station_information` content hash changes, signalling that box assignments and tiles need recalculating.
-- **Tiles N/M** — N tiles currently exist in KV out of M boxes in the current plan. N < M means tiles are missing and need building.
+- **Tile** — A geographic bounding box containing ~5,000 station/vehicle points. The tile is the unit of crawling, indexing, and querying.
+- **Cohort** — A subset of tiles scheduled for the same minute. With 15 cohorts and 149 tiles, each cohort has ~10 tiles.
+- **tile-meta** — Self-contained crawl manifest for one tile. Contains pre-baked system URLs, bbox, and center. Stored at `tile-meta:{boxId}`.
+- **tile-cohorts** — Maps cohort number → list of boxIds. Used by the modulo cron. Cached in Worker module scope.
+- **Tiles N/M** — N tiles currently exist in KV out of M expected from the cohort map. N < M means tiles are missing.
 - **Sync mode (`?sync=true`)** — Runs queue work inline in the HTTP request. Required for local dev since queues don't process in `wrangler dev`.
-- **Schedule intervals** — Each system has `base_interval_s` (300s), `rush_interval_s` (120s), `quiet_interval_s` (900s). Time-of-day determines which interval is used. Consecutive failures add exponential backoff (max 1 hour).
-- **Never Fetched** — A system that has a schedule entry but has never been successfully crawled.
-- **Consecutive Fails** — Number of sequential fetch failures for a system. Drives exponential backoff.
+- **Never Fetched** — A system that appears in tile-meta but has no cached station data in KV yet.

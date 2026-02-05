@@ -62,6 +62,18 @@ class MockKV {
     this.store.delete(key);
   }
 
+  async list(opts?: { prefix?: string; cursor?: string }): Promise<{
+    keys: Array<{ name: string }>;
+    list_complete: boolean;
+    cursor: string;
+  }> {
+    const prefix = opts?.prefix ?? "";
+    const keys = [...this.store.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .map((name) => ({ name }));
+    return { keys, list_complete: true, cursor: "" };
+  }
+
   /** Test helper: check if a key exists. */
   has(key: string): boolean {
     return this.store.has(key);
@@ -75,8 +87,18 @@ class MockKV {
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
+class MockQueue {
+  messages: unknown[] = [];
+  async send(msg: unknown): Promise<void> {
+    this.messages.push(msg);
+  }
+}
+
 function makeEnv(kv: MockKV): Env {
-  return { GBFS_KV: kv as unknown as KVNamespace };
+  return {
+    GBFS_KV: kv as unknown as KVNamespace,
+    CRAWL_QUEUE: new MockQueue() as unknown as Queue,
+  };
 }
 
 function request(path: string, method = "GET"): Request {
@@ -434,6 +456,64 @@ describe("Worker", () => {
       expect(resp.status).toBe(400);
       const body = await resp.text();
       expect(body).toContain("lat must be");
+    });
+  });
+
+  describe("GET /tiles/status", () => {
+    it("returns JSON with tile data when cohorts exist", async () => {
+      // Seed tile-cohorts and tile-meta
+      const cohorts = { 0: ["box-001"], 1: ["box-002"] };
+      await kv.put("tile-cohorts", JSON.stringify(cohorts));
+      await kv.put("tile-meta:box-001", JSON.stringify({
+        boxId: "box-001",
+        bbox: { minLat: 40, maxLat: 41, minLon: -74, maxLon: -73 },
+        center: { lat: 40.5, lon: -73.5 },
+        systems: [{ system_id: "sys_a", auto_discovery_url: "", name: "A", location: "NY", country_code: "US" }],
+      }));
+      await kv.put("tile-meta:box-002", JSON.stringify({
+        boxId: "box-002",
+        bbox: { minLat: 48, maxLat: 49, minLon: 2, maxLon: 3 },
+        center: { lat: 48.5, lon: 2.5 },
+        systems: [{ system_id: "sys_b", auto_discovery_url: "", name: "B", location: "Paris", country_code: "FR" }],
+      }));
+      // Seed a tile binary so box-001 shows as built
+      await kv.put("tile:box-001", "binary-data");
+
+      const resp = await worker.fetch(request("/tiles/status"), env);
+      expect(resp.status).toBe(200);
+      const body = await jsonBody<{ total_tiles: number; tiles: Array<{ boxId: string; has_tile_data: boolean; cohort: number }> }>(resp);
+      expect(body.total_tiles).toBe(2);
+
+      const tile1 = body.tiles.find(t => t.boxId === "box-001");
+      const tile2 = body.tiles.find(t => t.boxId === "box-002");
+      expect(tile1?.has_tile_data).toBe(true);
+      expect(tile1?.cohort).toBe(0);
+      expect(tile2?.has_tile_data).toBe(false);
+      expect(tile2?.cohort).toBe(1);
+    });
+
+    it("returns HTML when format=html", async () => {
+      await kv.put("tile-cohorts", JSON.stringify({ 0: ["box-001"] }));
+      await kv.put("tile-meta:box-001", JSON.stringify({
+        boxId: "box-001",
+        bbox: { minLat: 40, maxLat: 41, minLon: -74, maxLon: -73 },
+        center: { lat: 40.5, lon: -73.5 },
+        systems: [],
+      }));
+
+      const resp = await worker.fetch(request("/tiles/status?format=html"), env);
+      expect(resp.status).toBe(200);
+      expect(resp.headers.get("Content-Type")).toContain("text/html");
+      const body = await resp.text();
+      expect(body).toContain("Tile Status");
+      expect(body).toContain("box-001");
+    });
+
+    it("returns empty tiles when no cohorts exist", async () => {
+      const resp = await worker.fetch(request("/tiles/status"), env);
+      expect(resp.status).toBe(200);
+      const body = await jsonBody<{ total_tiles: number }>(resp);
+      expect(body.total_tiles).toBe(0);
     });
   });
 
