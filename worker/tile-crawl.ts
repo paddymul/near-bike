@@ -9,10 +9,15 @@
  *        - Writes updated station data back to KV
  *   3. Builds a KDBush tile from all fetched station data
  *   4. Writes the binary tile to KV
+ *   5. Updates tile-meta to track per-system failure counts.
+ *      Systems that fail DEAD_THRESHOLD consecutive times are stripped
+ *      from the manifest and recorded in the dead-systems KV set.
  *
  * Each tile is fully independent — no shared blobs, no contention.
  *
  * KV ops per tile: (1 + N) reads, (N + 1) writes (N = systems in tile)
+ *   + 1 tile-meta write when fail counts change
+ *   + 1 dead-systems read/write when a system crosses the threshold (rare)
  */
 
 import { fetchStationData } from "../src/lib/fetch-station-data.js";
@@ -30,6 +35,11 @@ import {
   type TileMeta,
   type TileSystemInfo,
 } from "../src/lib/tile-scheduling.js";
+import {
+  DEAD_THRESHOLD,
+  getDeadSystems,
+  putDeadSystems,
+} from "../src/lib/dead-systems.js";
 import type {
   SystemStationData,
   StationPoint,
@@ -56,12 +66,13 @@ export async function handleTileCrawl(
   boxId: string;
   systems_fetched: number;
   systems_failed: number;
+  systems_dead: number;
   points: number;
 }> {
   // Step 1: Read tile metadata (1 KV read)
   const metaRaw = await env.GBFS_KV.get(kvTileMetaKey(boxId));
   if (!metaRaw) {
-    return { boxId, systems_fetched: 0, systems_failed: 0, points: 0 };
+    return { boxId, systems_fetched: 0, systems_failed: 0, systems_dead: 0, points: 0 };
   }
 
   const tileMeta = JSON.parse(metaRaw) as TileMeta;
@@ -76,6 +87,9 @@ export async function handleTileCrawl(
   let fetched = 0;
   let failed = 0;
 
+  // Track per-system outcomes for fail-count bookkeeping
+  const outcomes = new Map<string, "success" | "fail">();
+
   for (const sys of systems) {
     try {
       const stationData = await fetchSystem(sys, env);
@@ -83,11 +97,14 @@ export async function handleTileCrawl(
         const points = extractPoints(stationData);
         allPoints.push(...points);
         fetched++;
+        outcomes.set(sys.system_id, "success");
       } else {
         failed++;
+        outcomes.set(sys.system_id, "fail");
       }
     } catch {
       failed++;
+      outcomes.set(sys.system_id, "fail");
     }
   }
 
@@ -98,7 +115,79 @@ export async function handleTileCrawl(
     await env.GBFS_KV.put(kvTileKey(boxId), tileBuffer);
   }
 
-  return { boxId, systems_fetched: fetched, systems_failed: failed, points: allPoints.length };
+  // Step 4: Update tile-meta with fail counts — strip dead systems
+  const { updatedSystems, deadSystemIds } = updateFailCounts(systems, outcomes);
+
+  const metaChanged =
+    updatedSystems.length !== systems.length ||
+    updatedSystems.some((s, i) => s.fails !== systems[i]!.fails);
+
+  if (metaChanged) {
+    const updatedMeta: TileMeta = {
+      ...tileMeta,
+      systems: updatedSystems,
+    };
+    await env.GBFS_KV.put(kvTileMetaKey(boxId), JSON.stringify(updatedMeta));
+  }
+
+  // Step 5: Record newly-dead systems in the dead-systems KV set.
+  // This only fires when a system crosses the threshold (rare, ~once per system).
+  if (deadSystemIds.length > 0) {
+    const deadMap = await getDeadSystems(env.GBFS_KV);
+    const now = new Date().toISOString();
+    for (const id of deadSystemIds) {
+      if (!deadMap[id]) {
+        deadMap[id] = { since: now, last_checked: now };
+      }
+    }
+    await putDeadSystems(env.GBFS_KV, deadMap);
+  }
+
+  return {
+    boxId,
+    systems_fetched: fetched,
+    systems_failed: failed,
+    systems_dead: deadSystemIds.length,
+    points: allPoints.length,
+  };
+}
+
+// ── Fail-count bookkeeping ───────────────────────────────────────────
+
+/**
+ * Update per-system fail counts based on crawl outcomes.
+ *
+ * - Successful systems: reset fails to 0 (field omitted).
+ * - Failed systems: increment fails.
+ * - Systems reaching DEAD_THRESHOLD: stripped from the returned array
+ *   and their IDs collected in deadSystemIds.
+ */
+function updateFailCounts(
+  systems: TileSystemInfo[],
+  outcomes: Map<string, "success" | "fail">,
+): { updatedSystems: TileSystemInfo[]; deadSystemIds: string[] } {
+  const updatedSystems: TileSystemInfo[] = [];
+  const deadSystemIds: string[] = [];
+
+  for (const sys of systems) {
+    const outcome = outcomes.get(sys.system_id);
+
+    if (outcome === "success") {
+      // Clear fail count on success
+      const { fails: _, ...rest } = sys;
+      updatedSystems.push(rest);
+    } else {
+      const newFails = (sys.fails ?? 0) + 1;
+      if (newFails >= DEAD_THRESHOLD) {
+        // Dead — strip from manifest
+        deadSystemIds.push(sys.system_id);
+      } else {
+        updatedSystems.push({ ...sys, fails: newFails });
+      }
+    }
+  }
+
+  return { updatedSystems, deadSystemIds };
 }
 
 // ── Per-system fetch ─────────────────────────────────────────────────

@@ -22,6 +22,8 @@ export interface TileSystemInfo {
   name: string;
   location: string;
   country_code: string;
+  /** Consecutive complete-failure count. Omitted (or 0) when healthy. */
+  fails?: number;
 }
 
 /** Self-contained crawl manifest for one tile, stored at tile-meta:{boxId}. */

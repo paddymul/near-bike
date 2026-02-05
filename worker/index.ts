@@ -71,6 +71,7 @@ import {
   type TileMeta,
 } from "../src/lib/tile-scheduling.js";
 import { computeSystemMeta, type SystemMeta } from "../src/lib/box-assign-meta.js";
+import { probeDeadSystems } from "../src/lib/dead-systems.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -1428,10 +1429,11 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     if (event.cron === "0 3 * * *") {
-      // Daily: refresh catalog + replan
+      // Daily: refresh catalog, probe dead systems, then replan
       ctx.waitUntil(
         (async () => {
-          await refreshCatalog(env.GBFS_KV);
+          const catalog = await refreshCatalog(env.GBFS_KV);
+          await probeDeadSystems(env.GBFS_KV, catalog);
           await runPlanner(env);
           cachedCohorts = null; // Invalidate so next cron picks up new map
         })(),

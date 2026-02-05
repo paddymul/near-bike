@@ -35,6 +35,7 @@ import {
   KV_SYSTEMS_CATALOG,
 } from "../src/lib/tile-scheduling.js";
 import type { SystemsCatalog, GbfsSystem } from "../src/types/gbfs.js";
+import { getDeadSystems } from "../src/lib/dead-systems.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -45,6 +46,7 @@ export interface PlannerEnv {
 export interface PlannerResult {
   total_boxes: number;
   total_systems: number;
+  dead_systems_excluded: number;
   tiles_written: number;
 }
 
@@ -67,9 +69,14 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   // Step 1: Load catalog
   const catalogRaw = await kv.get(KV_SYSTEMS_CATALOG);
   if (!catalogRaw) {
-    return { total_boxes: 0, total_systems: 0, tiles_written: 0 };
+    return { total_boxes: 0, total_systems: 0, dead_systems_excluded: 0, tiles_written: 0 };
   }
   const catalog = JSON.parse(catalogRaw) as SystemsCatalog;
+
+  // Load dead-systems set — these are excluded from tile manifests so they
+  // cost zero during normal crawl cycles. The daily probe tests them and
+  // removes recovered systems before the planner runs.
+  const deadSystemIds = new Set(Object.keys(await getDeadSystems(kv)));
 
   // Step 2: Build system metadata from station data where available
   const metas: SystemMeta[] = [];
@@ -158,7 +165,7 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   }
 
   if (metas.length === 0 && uncrawledSystemIds.length === 0) {
-    return { total_boxes: 0, total_systems: 0, tiles_written: 0 };
+    return { total_boxes: 0, total_systems: 0, dead_systems_excluded: 0, tiles_written: 0 };
   }
 
   // Step 3: Run box assignment (or chunk evenly for cold start)
@@ -201,6 +208,7 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
     return {
       total_boxes: boxIds.length,
       total_systems: catalog.systems.length,
+      dead_systems_excluded: 0,
       tiles_written: tilesWritten,
     };
   }
@@ -219,6 +227,7 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
           bbox: box.bbox,
           center: box.center,
           systems: box.system_ids
+            .filter((id) => !deadSystemIds.has(id))
             .map((id) => {
               const sys = systemMap.get(id);
               return sys ? systemToTileInfo(sys) : null;
@@ -232,11 +241,13 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   }
 
   // Step 4b: Chunk uncrawled systems into small tiles (avoid mega-tile at 0,0)
+  // Exclude dead systems — they've already been probed today.
   const SYSTEMS_PER_UNCRAWLED_TILE = 25;
-  if (uncrawledSystemIds.length > 0) {
+  const liveUncrawledIds = uncrawledSystemIds.filter((id) => !deadSystemIds.has(id));
+  if (liveUncrawledIds.length > 0) {
     const uncrawledChunks: string[][] = [];
-    for (let i = 0; i < uncrawledSystemIds.length; i += SYSTEMS_PER_UNCRAWLED_TILE) {
-      uncrawledChunks.push(uncrawledSystemIds.slice(i, i + SYSTEMS_PER_UNCRAWLED_TILE));
+    for (let i = 0; i < liveUncrawledIds.length; i += SYSTEMS_PER_UNCRAWLED_TILE) {
+      uncrawledChunks.push(liveUncrawledIds.slice(i, i + SYSTEMS_PER_UNCRAWLED_TILE));
     }
 
     for (let i = 0; i < uncrawledChunks.length; i += BATCH_SIZE) {
@@ -290,6 +301,7 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   return {
     total_boxes: allBoxIds.length,
     total_systems: metas.length + uncrawledSystemIds.length,
+    dead_systems_excluded: deadSystemIds.size,
     tiles_written: tilesWritten,
   };
 }
