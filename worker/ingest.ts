@@ -8,6 +8,11 @@
  *   3. Computes and writes system metadata for box assignment
  *   4. Detects content changes and flags dirty plan if station info changed
  *   5. Updates scheduling state (success/failure)
+ *
+ * To minimize KV reads/writes, the queue handler in index.ts pre-loads
+ * shared state (schedule:all, meta:all, plan:dirty) once per batch and
+ * passes the in-memory maps here. Each message mutates the maps; the
+ * caller writes them back once after the batch completes.
  */
 
 import { fetchStationData } from "../src/lib/fetch-station-data.js";
@@ -15,13 +20,8 @@ import {
   fetchAvailability,
   stationDataToAvailabilityInput,
 } from "../src/lib/fetch-availability.js";
-import { computeSystemMeta } from "../src/lib/box-assign-meta.js";
-import {
-  getScheduleEntry,
-  recordSuccess,
-  recordFailure,
-  type KVStore,
-} from "../src/lib/kv-scheduling.js";
+import { computeSystemMeta, type SystemMeta } from "../src/lib/box-assign-meta.js";
+import type { ScheduleMap } from "../src/lib/kv-scheduling.js";
 import type {
   GbfsSystem,
   SystemStationData,
@@ -41,11 +41,19 @@ export interface IngestEnv {
   TILE_QUEUE: Queue;
 }
 
+/**
+ * Pre-loaded shared state passed into each message handler.
+ * Mutated in-place; the caller writes back to KV once per batch.
+ */
+export interface BatchContext {
+  scheduleMap: ScheduleMap;
+  metaMap: Record<string, SystemMeta>;
+  planDirty: boolean;
+}
+
 // ── KV key conventions ───────────────────────────────────────────────
 
 const kvStationKey = (id: string) => `station:${id}`;
-const META_ALL = "meta:all";
-const PLAN_DIRTY = "plan:dirty";
 
 // ── Content hashing (Workers-compatible, no node:crypto) ─────────────
 
@@ -61,12 +69,16 @@ async function sha256(content: string): Promise<string> {
 
 /**
  * Process a single ingest message: fetch one system's GBFS data.
+ *
+ * Reads/writes station data to KV directly (per-system, can't batch).
+ * Mutates ctx.scheduleMap, ctx.metaMap, ctx.planDirty in-place — caller
+ * is responsible for writing these back to KV after the batch.
  */
 export async function handleIngestMessage(
   msg: IngestMessage,
   env: IngestEnv,
+  ctx: BatchContext,
 ): Promise<void> {
-  const kv = env.GBFS_KV as unknown as KVStore;
   const systemId = msg.system_id;
   const now = new Date().toISOString();
 
@@ -97,7 +109,12 @@ export async function handleIngestMessage(
 
     // Check for fetch errors (all feeds failed)
     if (stationData.errors.length > 0 && !stationData.station_information && !stationData.free_bike_status) {
-      await recordFailure(kv, systemId, now);
+      // Record failure in-memory
+      const entry = ctx.scheduleMap[systemId];
+      if (entry) {
+        entry.last_failure_at = now;
+        entry.consecutive_fails += 1;
+      }
       return;
     }
 
@@ -108,35 +125,42 @@ export async function handleIngestMessage(
       { expirationTtl: 86400 },
     );
 
-    // Compute and store system metadata for box assignment (read-modify-write meta:all)
+    // Compute and store system metadata in-memory (no KV read/write)
     const meta = computeSystemMeta(stationData);
     if (meta) {
-      const metaRaw = await env.GBFS_KV.get(META_ALL);
-      const metaMap: Record<string, typeof meta> = metaRaw ? JSON.parse(metaRaw) : {};
-      metaMap[systemId] = meta;
-      await env.GBFS_KV.put(META_ALL, JSON.stringify(metaMap));
+      ctx.metaMap[systemId] = meta;
     }
 
     // Content-hash change detection on station_information
     // (station geometry changes require tile rebuilds)
-    const schedule = await getScheduleEntry(kv, systemId);
+    const schedule = ctx.scheduleMap[systemId];
     let contentHash: string | undefined;
 
     if (stationData.station_information) {
       const infoJson = JSON.stringify(stationData.station_information);
       contentHash = await sha256(infoJson);
 
-      // If station info changed, flag plan as dirty
+      // If station info changed, flag plan as dirty (in-memory)
       if (schedule && contentHash !== schedule.last_content_hash) {
-        await env.GBFS_KV.put(PLAN_DIRTY, "1");
+        ctx.planDirty = true;
       }
     }
 
-    // Record success
-    await recordSuccess(kv, systemId, now, contentHash);
+    // Record success in-memory
+    if (schedule) {
+      schedule.last_success_at = now;
+      schedule.consecutive_fails = 0;
+      if (contentHash !== undefined) {
+        schedule.last_content_hash = contentHash;
+      }
+    }
   } catch (err: unknown) {
-    // Record failure for scheduling backoff
-    await recordFailure(kv, systemId, now);
+    // Record failure in-memory
+    const entry = ctx.scheduleMap[systemId];
+    if (entry) {
+      entry.last_failure_at = now;
+      entry.consecutive_fails += 1;
+    }
     throw err; // Re-throw so Queue retries the message
   }
 }

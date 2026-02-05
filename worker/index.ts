@@ -22,7 +22,7 @@
  *   GET /planner/run?sync=true         — run planner + build tiles inline (local dev)
  *
  * Crons:
- *   * * * * *       — every minute: enqueue due systems for ingest
+ *   *\/5 * * * *    — every 5 min: enqueue due systems for ingest
  *   *\/10 * * * *   — every 10 min: run planner if dirty
  *   0 3 * * *       — daily: refresh systems catalog
  */
@@ -48,14 +48,20 @@ import {
   listDueSystems,
   initializeSchedules,
   getAllSchedules,
+  putAllSchedules,
   type KVStore,
   type ScheduleEntry,
+  type ScheduleMap,
 } from "../src/lib/kv-scheduling.js";
 import { getInterval, getBackoffMs } from "../src/lib/ingest-scheduler.js";
-import { handleIngestMessage, type IngestMessage } from "./ingest.js";
+import { handleIngestMessage, type IngestMessage, type BatchContext } from "./ingest.js";
 import { runPlannerIfDirty, runPlanner, type TileBuildMessage } from "./planner.js";
 import { handleTileBuildMessage, buildSingleTile, rebuildBoxIndex } from "./tile-builder.js";
 import type { MetaBoxAssignment, SystemMeta } from "../src/lib/box-assign-meta.js";
+
+// ── KV keys for batch context ───────────────────────────────────────
+const META_ALL = "meta:all";
+const PLAN_DIRTY = "plan:dirty";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -713,6 +719,20 @@ async function handleIngestRun(env: Env, url: URL): Promise<Response> {
     (e) => e.last_success_at === null,
   ).length;
 
+  // Pre-load shared state for the batch (same pattern as queue handler)
+  const [scheduleMap, metaRaw, dirtyRaw] = await Promise.all([
+    getAllSchedules(kv),
+    env.GBFS_KV.get(META_ALL),
+    env.GBFS_KV.get(PLAN_DIRTY),
+  ]);
+
+  const ctx: BatchContext = {
+    scheduleMap,
+    metaMap: metaRaw ? (JSON.parse(metaRaw) as Record<string, SystemMeta>) : {},
+    planDirty: dirtyRaw === "1",
+  };
+
+  const wasDirtyBefore = ctx.planDirty;
   let fetched = 0;
   let failed = 0;
 
@@ -727,12 +747,21 @@ async function handleIngestRun(env: Env, url: URL): Promise<Response> {
     };
 
     try {
-      await handleIngestMessage(msg, env);
+      await handleIngestMessage(msg, env, ctx);
       fetched++;
     } catch {
       failed++;
     }
   }
+
+  // Write shared state back to KV
+  await Promise.all([
+    putAllSchedules(kv, ctx.scheduleMap),
+    env.GBFS_KV.put(META_ALL, JSON.stringify(ctx.metaMap)),
+    ...(ctx.planDirty && !wasDirtyBefore
+      ? [env.GBFS_KV.put(PLAN_DIRTY, "1")]
+      : []),
+  ]);
 
   return json({
     ok: true,
@@ -883,7 +912,7 @@ export default {
       // Every 10 min: run planner if dirty
       ctx.waitUntil(runPlannerIfDirty(env));
     } else {
-      // Every minute (default): enqueue due systems
+      // Every 5 min: enqueue due systems
       ctx.waitUntil(enqueueDueSystems(env));
     }
   },
@@ -892,18 +921,69 @@ export default {
     batch: MessageBatch<IngestMessage | TileBuildMessage>,
     env: Env,
   ): Promise<void> {
+    // Separate ingest messages from tile build messages
+    const ingestMsgs: Array<{ msg: Message<IngestMessage>; body: IngestMessage }> = [];
+    const tileMsgs: Array<{ msg: Message<TileBuildMessage>; body: TileBuildMessage }> = [];
+
     for (const msg of batch.messages) {
-      try {
-        const body = msg.body;
+      const body = msg.body;
+      if ("auto_discovery_url" in body) {
+        ingestMsgs.push({ msg: msg as Message<IngestMessage>, body: body as IngestMessage });
+      } else if ("system_ids" in body) {
+        tileMsgs.push({ msg: msg as Message<TileBuildMessage>, body: body as TileBuildMessage });
+      } else {
+        msg.ack(); // Unknown message type — discard
+      }
+    }
 
-        if ("auto_discovery_url" in body) {
-          // Ingest message: fetch one system's GBFS data
-          await handleIngestMessage(body as IngestMessage, env);
-        } else if ("system_ids" in body) {
-          // Tile build message: build one box's tile
-          await handleTileBuildMessage(body as TileBuildMessage, env);
+    // ── Batched ingest processing ─────────────────────────────────
+    // Load shared state once for the entire batch (3 KV reads),
+    // process all messages (mutating in-memory maps), then write
+    // back once (up to 3 KV writes). This replaces 4N reads + 4N
+    // writes with 3 reads + 3 writes per batch.
+    if (ingestMsgs.length > 0) {
+      const kv = env.GBFS_KV as unknown as KVStore;
+
+      // Load shared state in parallel (3 KV reads)
+      const [scheduleMap, metaRaw, dirtyRaw] = await Promise.all([
+        getAllSchedules(kv),
+        env.GBFS_KV.get(META_ALL),
+        env.GBFS_KV.get(PLAN_DIRTY),
+      ]);
+
+      const ctx: BatchContext = {
+        scheduleMap,
+        metaMap: metaRaw ? (JSON.parse(metaRaw) as Record<string, SystemMeta>) : {},
+        planDirty: dirtyRaw === "1",
+      };
+
+      const wasDirtyBefore = ctx.planDirty;
+
+      // Process each ingest message, mutating ctx in-place
+      for (const { msg, body } of ingestMsgs) {
+        try {
+          await handleIngestMessage(body, env, ctx);
+          msg.ack();
+        } catch {
+          msg.retry();
         }
+      }
 
+      // Write shared state back to KV (up to 3 KV writes)
+      await Promise.all([
+        putAllSchedules(kv, ctx.scheduleMap),
+        env.GBFS_KV.put(META_ALL, JSON.stringify(ctx.metaMap)),
+        // Only write plan:dirty if it changed from false → true
+        ...(ctx.planDirty && !wasDirtyBefore
+          ? [env.GBFS_KV.put(PLAN_DIRTY, "1")]
+          : []),
+      ]);
+    }
+
+    // ── Tile build processing (no batching needed — low volume) ───
+    for (const { msg, body } of tileMsgs) {
+      try {
+        await handleTileBuildMessage(body, env);
         msg.ack();
       } catch {
         msg.retry();
