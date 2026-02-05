@@ -65,11 +65,16 @@ export async function handleTileCrawl(
   const tileMeta = JSON.parse(metaRaw) as TileMeta;
 
   // Step 2: Fetch each system's station data
+  // Cap at 100 systems per invocation to stay within the 1,000 subrequest
+  // limit (~6 subrequests per system: 1 KV read + 2-4 HTTP + 1 KV write).
+  const MAX_SYSTEMS = 100;
+  const systems = tileMeta.systems.slice(0, MAX_SYSTEMS);
+
   const allPoints: StationPoint[] = [];
   let fetched = 0;
   let failed = 0;
 
-  for (const sys of tileMeta.systems) {
+  for (const sys of systems) {
     try {
       const stationData = await fetchSystem(sys, env);
       if (stationData) {

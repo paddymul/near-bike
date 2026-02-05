@@ -31,6 +31,7 @@ import {
   type TileMeta,
   type TileCohortMap,
   KV_TILE_COHORTS,
+  KV_TILE_META_PREFIX,
   KV_BOX_INDEX,
   KV_SYSTEMS_CATALOG,
 } from "../src/lib/tile-scheduling.js";
@@ -79,36 +80,73 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   }
 
   // Read station data for systems that have been crawled.
-  // We read in batches to stay within the 1,000 subrequest limit.
-  // With ~1,200 systems, we need at most 2 pages of reads.
+  // On cold start, skip station reads entirely (saves 1,200+ subrequests)
+  // since no station data exists yet — all metas will be synthetic.
+  // We detect cold start by checking if any tile-meta keys exist.
   const systemIds = catalog.systems.map((s) => s.system_id);
   const BATCH_SIZE = 50;
 
-  for (let i = 0; i < systemIds.length; i += BATCH_SIZE) {
-    const batch = systemIds.slice(i, i + BATCH_SIZE);
-    const results = await Promise.all(
-      batch.map((id) => kv.get(kvStationKey(id))),
+  const tileMetaList = await kv.list({ prefix: "tile-meta:" });
+  const isColdStart = tileMetaList.keys.length === 0;
+
+  if (!isColdStart) {
+    // List station keys to know which systems have data, avoiding
+    // blind reads of all 1,200+ systems (which would exceed the
+    // 1,000 subrequest limit). kv.list() is a single subrequest.
+    const stationList = await kv.list({ prefix: "station:" });
+    const crawledIds = new Set(
+      stationList.keys.map((k) => k.name.replace("station:", "")),
     );
 
-    for (let j = 0; j < batch.length; j++) {
-      const raw = results[j];
-      const systemId = batch[j]!;
-      const sys = systemMap.get(systemId)!;
+    // Read only crawled systems' station data (typically ~700-900)
+    const crawledSystemIds = systemIds.filter((id) => crawledIds.has(id));
+    const uncrawledSystemIds = systemIds.filter((id) => !crawledIds.has(id));
 
-      if (raw) {
-        // Have station data — compute real metadata
-        const stationData = JSON.parse(raw) as SystemStationData;
-        const meta = computeSystemMeta(stationData);
-        if (meta) {
-          metas.push(meta);
-          continue;
+    for (let i = 0; i < crawledSystemIds.length; i += BATCH_SIZE) {
+      const batch = crawledSystemIds.slice(i, i + BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map((id) => kv.get(kvStationKey(id))),
+      );
+
+      for (let j = 0; j < batch.length; j++) {
+        const raw = results[j];
+        const systemId = batch[j]!;
+
+        if (raw) {
+          const stationData = JSON.parse(raw) as SystemStationData;
+          const meta = computeSystemMeta(stationData);
+          if (meta) {
+            metas.push(meta);
+            continue;
+          }
         }
-      }
 
-      // No station data or empty — create synthetic metadata from catalog.
-      // Uses a single point at (0,0) weighted by 1 so it participates in
-      // box assignment but doesn't dominate geography. The daily planner
-      // will refine once real station data is available.
+        // Station key existed but data was empty/invalid
+        metas.push({
+          system_id: systemId,
+          point_count: 1,
+          station_count: 0,
+          bike_count: 0,
+          bbox: { minLat: 0, maxLat: 0, minLon: 0, maxLon: 0 },
+          centroid: { lat: 0, lon: 0 },
+        });
+      }
+    }
+
+    // Uncrawled systems get synthetic metadata
+    for (const systemId of uncrawledSystemIds) {
+      metas.push({
+        system_id: systemId,
+        point_count: 1,
+        station_count: 0,
+        bike_count: 0,
+        bbox: { minLat: 0, maxLat: 0, minLon: 0, maxLon: 0 },
+        centroid: { lat: 0, lon: 0 },
+      });
+    }
+  } else {
+    // Cold start: all systems get synthetic metadata, no KV reads needed.
+    for (const systemId of systemIds) {
       metas.push({
         system_id: systemId,
         point_count: 1,
@@ -124,13 +162,54 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
     return { total_boxes: 0, total_systems: 0, tiles_written: 0 };
   }
 
-  // Step 3: Run box assignment
+  // Step 3: Run box assignment (or chunk evenly for cold start)
+  let tilesWritten = 0;
+
+  if (isColdStart) {
+    // Cold start: skip geographic box assignment (all centroids are 0,0).
+    // Instead, chunk systems into small tiles (~8 systems each) so the
+    // queue consumer stays well under the 1,000 subrequest limit per tile.
+    const SYSTEMS_PER_TILE = 8;
+    const chunks: GbfsSystem[][] = [];
+    for (let i = 0; i < catalog.systems.length; i += SYSTEMS_PER_TILE) {
+      chunks.push(catalog.systems.slice(i, i + SYSTEMS_PER_TILE));
+    }
+
+    const boxIds: string[] = [];
+    for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
+      const batch = chunks.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map((chunk, batchIdx) => {
+          const boxId = `init-${String(i + batchIdx).padStart(4, "0")}`;
+          boxIds.push(boxId);
+          const tileMeta: TileMeta = {
+            boxId,
+            bbox: { minLat: -90, maxLat: 90, minLon: -180, maxLon: 180 },
+            center: { lat: 0, lon: 0 },
+            systems: chunk.map(systemToTileInfo),
+          };
+          tilesWritten++;
+          return kv.put(kvTileMetaKey(boxId), JSON.stringify(tileMeta));
+        }),
+      );
+    }
+
+    // Write cohort map and placeholder box-index
+    const cohorts = assignCohorts(boxIds);
+    await kv.put(KV_TILE_COHORTS, JSON.stringify(cohorts));
+    await kv.put(KV_BOX_INDEX, buildBoxIndex([]));
+
+    return {
+      total_boxes: boxIds.length,
+      total_systems: catalog.systems.length,
+      tiles_written: tilesWritten,
+    };
+  }
+
+  // Normal (non-cold-start) path: geographic box assignment
   const boxes = assignBoxesFromMeta(metas);
 
   // Step 4: Write tile-meta:{boxId} for each tile
-  // Build lookup: system_id → GbfsSystem for creating TileSystemInfo
-  let tilesWritten = 0;
-
   for (let i = 0; i < boxes.length; i += BATCH_SIZE) {
     const batch = boxes.slice(i, i + BATCH_SIZE);
     await Promise.all(
@@ -152,12 +231,22 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
     );
   }
 
-  // Step 5: Write cohort map
+  // Step 5: Delete stale tile-meta keys from previous plan
+  const newBoxIdSet = new Set(boxes.map((b) => b.boxId));
+  const staleKeys = tileMetaList.keys
+    .map((k) => k.name)
+    .filter((name) => !newBoxIdSet.has(name.replace(KV_TILE_META_PREFIX, "")));
+  for (let i = 0; i < staleKeys.length; i += BATCH_SIZE) {
+    const batch = staleKeys.slice(i, i + BATCH_SIZE);
+    await Promise.all(batch.map((k) => kv.delete(k)));
+  }
+
+  // Step 6: Write cohort map
   const boxIds = boxes.map((b) => b.boxId);
   const cohorts = assignCohorts(boxIds);
   await kv.put(KV_TILE_COHORTS, JSON.stringify(cohorts));
 
-  // Step 6: Write box-index (spatial routing tile for queries)
+  // Step 7: Write box-index (spatial routing tile for queries)
   const boxAssignments: BoxAssignment[] = boxes.map((meta) => ({
     boxId: meta.boxId,
     center: meta.center,
