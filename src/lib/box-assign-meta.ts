@@ -31,6 +31,8 @@ export interface SystemMeta {
   bike_count: number;
   bbox: BBox;
   centroid: { lat: number; lon: number };
+  /** ISO timestamp of when station data was last fetched. */
+  fetched_at?: string;
 }
 
 /** Box assignment result — maps a box to its constituent systems. */
@@ -96,6 +98,7 @@ export function computeSystemMeta(data: SystemStationData): SystemMeta | null {
       lat: sumLat / points.length,
       lon: sumLon / points.length,
     },
+    fetched_at: data.fetched_at,
   };
 }
 

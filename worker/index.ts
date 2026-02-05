@@ -44,12 +44,15 @@ import {
   ingestStatusPageHtml,
   systemsPageHtml,
   tilesStatusPageHtml,
+  tileDetailPageHtml,
   bikeshareSystemPageHtml,
   type IngestStatusData,
   type SystemsPageData,
   type TilesStatusData,
+  type TileDetailData,
   type BikeshareSystemData,
 } from "./pages.js";
+import { haversineKm } from "../src/lib/box-assign.js";
 import { runPlanner } from "./planner.js";
 import { handleTileCrawl } from "./tile-crawl.js";
 import {
@@ -58,6 +61,7 @@ import {
   kvStationKey,
   kvSystemMetaKey,
   kvTileKey,
+  kvTileMetaKey,
   KV_TILE_COHORTS,
   KV_BOX_INDEX,
   KV_SYSTEMS_CATALOG,
@@ -66,7 +70,7 @@ import {
   type TileCrawlMessage,
   type TileMeta,
 } from "../src/lib/tile-scheduling.js";
-import { computeSystemMeta } from "../src/lib/box-assign-meta.js";
+import { computeSystemMeta, type SystemMeta } from "../src/lib/box-assign-meta.js";
 import type {
   SystemsCatalog,
   GbfsSystem,
@@ -514,10 +518,11 @@ async function handleIngestInit(env: Env): Promise<Response> {
  * Migrate existing station data to system-meta keys.
  * This is a one-time migration to bootstrap system-meta for existing crawled systems.
  */
-async function handleMigrateSystemMeta(env: Env): Promise<Response> {
+async function handleMigrateSystemMeta(env: Env, url?: URL): Promise<Response> {
   const kv = env.GBFS_KV;
   const BATCH = 50;
   const MAX_MIGRATE = 200; // Stay under subrequest limit
+  const force = url?.searchParams.get("force") === "true";
 
   // List station keys (paginate)
   const stationKeys: string[] = [];
@@ -530,22 +535,28 @@ async function handleMigrateSystemMeta(env: Env): Promise<Response> {
     cursor = list.list_complete ? undefined : list.cursor;
   } while (cursor && stationKeys.length < MAX_MIGRATE);
 
-  // Check which already have system-meta
-  const existing = new Set<string>();
-  let metaCursor: string | undefined;
-  do {
-    const list = await kv.list({ prefix: "system-meta:", cursor: metaCursor });
-    for (const key of list.keys) {
-      existing.add(key.name.replace("system-meta:", ""));
-    }
-    metaCursor = list.list_complete ? undefined : list.cursor;
-  } while (metaCursor);
+  let toMigrate: string[];
+  if (force) {
+    // Force re-migration of all station keys (to update schema, e.g. add fetched_at)
+    toMigrate = stationKeys.map((k) => k.replace("station:", "")).slice(0, MAX_MIGRATE);
+  } else {
+    // Check which already have system-meta
+    const existing = new Set<string>();
+    let metaCursor: string | undefined;
+    do {
+      const list = await kv.list({ prefix: "system-meta:", cursor: metaCursor });
+      for (const key of list.keys) {
+        existing.add(key.name.replace("system-meta:", ""));
+      }
+      metaCursor = list.list_complete ? undefined : list.cursor;
+    } while (metaCursor);
 
-  // Find station keys without system-meta
-  const toMigrate = stationKeys
-    .map((k) => k.replace("station:", ""))
-    .filter((id) => !existing.has(id))
-    .slice(0, MAX_MIGRATE);
+    // Find station keys without system-meta
+    toMigrate = stationKeys
+      .map((k) => k.replace("station:", ""))
+      .filter((id) => !existing.has(id))
+      .slice(0, MAX_MIGRATE);
+  }
 
   if (toMigrate.length === 0) {
     return json({ ok: true, migrated: 0, message: "All systems already have meta" });
@@ -1003,6 +1014,134 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
   return json(pageData);
 }
 
+// ── Tile detail page ─────────────────────────────────────────────────
+
+async function handleTileDetail(
+  env: Env,
+  boxId: string,
+  url: URL,
+  request: Request,
+): Promise<Response> {
+  const wantsHtml = wantsHtmlResponse(url, request);
+  const kv = env.GBFS_KV;
+
+  // Load tile metadata
+  const metaRaw = await kv.get(kvTileMetaKey(boxId));
+  if (!metaRaw) {
+    if (wantsHtml) return html(errorPageHtml(`Tile "${boxId}" not found.`));
+    return jsonError(`Tile "${boxId}" not found.`, 404);
+  }
+  const tileMeta = JSON.parse(metaRaw) as TileMeta;
+
+  // Load cohorts, tile existence, and system-meta ages in parallel
+  const systemIds = tileMeta.systems.map((s) => s.system_id);
+  const [cohortsRaw, tileExists, ...metaResults] = await Promise.all([
+    kv.get(KV_TILE_COHORTS),
+    kv.get(kvTileKey(boxId), { type: "arrayBuffer" }).then((v) => v !== null),
+    ...systemIds.map((id) => kv.get(kvSystemMetaKey(id))),
+  ]);
+
+  const cohorts: TileCohortMap = cohortsRaw ? JSON.parse(cohortsRaw) : {};
+  const numCohorts = Object.keys(cohorts).length || DEFAULT_NUM_COHORTS;
+
+  // Find this tile's cohort
+  let tileCohort = -1;
+  for (const [cohortStr, boxIds] of Object.entries(cohorts)) {
+    if (boxIds.includes(boxId)) {
+      tileCohort = Number(cohortStr);
+      break;
+    }
+  }
+
+  // Compute next crawl minute
+  const currentMinute = new Date().getMinutes();
+  let nextCrawl = tileCohort;
+  if (tileCohort >= 0) {
+    for (let m = currentMinute; m < currentMinute + 60; m++) {
+      if (getCohortForMinute(m, numCohorts) === tileCohort) {
+        nextCrawl = m % 60;
+        break;
+      }
+    }
+  }
+
+  // Build station ages from lightweight system-meta (not full station data)
+  const stationAges = new Map<string, { fetched_at: string | null; age: string | null }>();
+  for (let i = 0; i < systemIds.length; i++) {
+    const raw = metaResults[i];
+    if (raw) {
+      const meta = JSON.parse(raw as string) as SystemMeta;
+      if (meta.fetched_at) {
+        stationAges.set(systemIds[i]!, {
+          fetched_at: meta.fetched_at,
+          age: timeAgo(meta.fetched_at),
+        });
+      }
+    }
+  }
+
+  // Compute bbox area (approximate km²)
+  const { bbox, center } = tileMeta;
+  const latSpanKm = (bbox.maxLat - bbox.minLat) * 111;
+  const lonSpanKm = (bbox.maxLon - bbox.minLon) * 111 * Math.cos((center.lat * Math.PI) / 180);
+  const bboxAreaKm2 = Math.round(latSpanKm * lonSpanKm);
+
+  // City name from first system's location
+  const city = tileMeta.systems[0]?.location ?? "Unknown";
+
+  // Find adjacent tiles
+  const tileMetaList = await kv.list({ prefix: KV_TILE_META_PREFIX });
+  const tileMetaKeys = tileMetaList.keys.map((k) => k.name).filter((k) => k !== kvTileMetaKey(boxId));
+
+  const BATCH = 50;
+  const adjacentTiles: TileDetailData["adjacent_tiles"] = [];
+
+  for (let i = 0; i < tileMetaKeys.length; i += BATCH) {
+    const batch = tileMetaKeys.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map((k) => kv.get(k)));
+    for (const raw of results) {
+      if (!raw) continue;
+      const other = JSON.parse(raw) as TileMeta;
+      const dist = haversineKm(center.lat, center.lon, other.center.lat, other.center.lon);
+      if (dist <= 200) {
+        adjacentTiles.push({
+          boxId: other.boxId,
+          city: other.systems[0]?.location ?? "Unknown",
+          center: other.center,
+          distance_km: dist,
+          systems_count: other.systems.length,
+        });
+      }
+    }
+  }
+  adjacentTiles.sort((a, b) => a.distance_km - b.distance_km);
+
+  const data: TileDetailData = {
+    boxId,
+    city,
+    center,
+    bbox,
+    bbox_area_km2: bboxAreaKm2,
+    cohort: tileCohort,
+    next_crawl_minute: nextCrawl,
+    has_tile_data: tileExists,
+    systems: tileMeta.systems.map((s) => ({
+      system_id: s.system_id,
+      name: s.name,
+      location: s.location,
+      country_code: s.country_code,
+      fetched_at: stationAges.get(s.system_id)?.fetched_at ?? null,
+      fetched_age: stationAges.get(s.system_id)?.age ?? null,
+    })),
+    adjacent_tiles: adjacentTiles,
+  };
+
+  if (wantsHtml) {
+    return html(tileDetailPageHtml(data));
+  }
+  return json(data);
+}
+
 // ── Tiles status page ────────────────────────────────────────────────
 
 async function handleTilesStatus(env: Env, url: URL, request: Request): Promise<Response> {
@@ -1048,23 +1187,25 @@ async function handleTilesStatus(env: Env, url: URL, request: Request): Promise<
     }
   }
 
-  // Sample station data for ages (limit to 200 systems to stay under subrequest limit)
-  const allSystemIds = new Set<string>();
+  // Read lightweight system-meta for ages (~150 bytes each vs 10-500KB for full station data).
+  // Pick one representative system per tile to stay well under 1000 subrequest limit.
+  // (274 tiles + 274 metas + 3 list/get = ~551 reads, vs 1209 if we read all systems)
+  const representativeIds = new Set<string>();
   for (const meta of allTileMetas) {
-    for (const sys of meta.systems) allSystemIds.add(sys.system_id);
+    if (meta.systems.length > 0) representativeIds.add(meta.systems[0]!.system_id);
   }
 
   const stationAges = new Map<string, string>(); // system_id → fetched_at
-  const systemIds = [...allSystemIds].slice(0, 200); // Sample to stay under limit
+  const systemIds = [...representativeIds];
   for (let i = 0; i < systemIds.length; i += BATCH) {
     const batch = systemIds.slice(i, i + BATCH);
     const results = await Promise.all(
-      batch.map((id) => kv.get(kvStationKey(id))),
+      batch.map((id) => kv.get(kvSystemMetaKey(id))),
     );
     for (let j = 0; j < batch.length; j++) {
       if (results[j]) {
-        const data = JSON.parse(results[j]!) as SystemStationData;
-        stationAges.set(batch[j]!, data.fetched_at);
+        const meta = JSON.parse(results[j]!) as SystemMeta;
+        if (meta.fetched_at) stationAges.set(batch[j]!, meta.fetched_at);
       }
     }
   }
@@ -1186,6 +1327,9 @@ function matchRoute(
   const bikeshareSystemMatch = pathname.match(/^\/bikeshare-systems\/([^/]+)$/);
   if (bikeshareSystemMatch) return { handler: "bikeshareSystem", param: bikeshareSystemMatch[1] };
 
+  const tileDetailMatch = pathname.match(/^\/tiles\/([^/]+)$/);
+  if (tileDetailMatch) return { handler: "tileDetail", param: tileDetailMatch[1] };
+
   return null;
 }
 
@@ -1231,6 +1375,7 @@ export default {
             "GET /systems/refresh",
             "GET /systems/status",
             "GET /tiles/status",
+            "GET /tiles/:boxId",
             "GET /station/:system_id",
             "GET /availability/:system_id",
             "GET /nearest?lat=&lon=&k=",
@@ -1246,6 +1391,8 @@ export default {
         return handleRefreshSystems(env.GBFS_KV);
       case "systemsStatus":
         return handleSystemsStatus(env, url, request);
+      case "tileDetail":
+        return handleTileDetail(env, route.param!, url, request);
       case "tilesStatus":
         return handleTilesStatus(env, url, request);
       case "getStation":
@@ -1267,7 +1414,7 @@ export default {
       case "kvClear":
         return handleKvClear(env, url);
       case "migrateSystemMeta":
-        return handleMigrateSystemMeta(env);
+        return handleMigrateSystemMeta(env, url);
       case "consolidateMeta":
         return handleConsolidateMeta(env);
       default:

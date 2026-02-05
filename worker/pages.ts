@@ -617,7 +617,7 @@ export function tilesStatusPageHtml(data: TilesStatusData): string {
 
       return `<tr>
       <td class="num">${i + 1}</td>
-      <td><span class="mono">${esc(t.boxId)}</span></td>
+      <td><a href="/tiles/${esc(t.boxId)}" class="mono">${esc(t.boxId)}</a></td>
       <td class="num${cohortCls}">${t.cohort}</td>
       <td class="num">:${String(t.next_crawl_minute).padStart(2, "0")}</td>
       <td class="num">${t.systems_count}</td>
@@ -858,6 +858,119 @@ export function bikeshareSystemPageHtml(data: BikeshareSystemData): string {
       for (const r of rows) { r.style.display = r.textContent.toLowerCase().includes(q) ? '' : 'none'; }
     }
   </script>
+</body>
+</html>`;
+}
+
+// ── Tile detail page ─────────────────────────────────────────────────
+
+export interface TileDetailData {
+  boxId: string;
+  city: string;
+  center: { lat: number; lon: number };
+  bbox: { minLat: number; maxLat: number; minLon: number; maxLon: number };
+  bbox_area_km2: number;
+  cohort: number;
+  next_crawl_minute: number;
+  has_tile_data: boolean;
+  systems: Array<{
+    system_id: string;
+    name: string;
+    location: string;
+    country_code: string;
+    fetched_at: string | null;
+    fetched_age: string | null;
+  }>;
+  adjacent_tiles: Array<{
+    boxId: string;
+    city: string;
+    center: { lat: number; lon: number };
+    distance_km: number;
+    systems_count: number;
+  }>;
+}
+
+export function tileDetailPageHtml(data: TileDetailData): string {
+  const summaryCards = [
+    card("Systems", data.systems.length),
+    card("Area", `${data.bbox_area_km2.toLocaleString()} km\u00B2`),
+    card("Cohort", data.cohort >= 0 ? data.cohort : "\u2014"),
+    card("Built", data.has_tile_data ? "yes" : "no", data.has_tile_data ? "ok" : "warn"),
+  ].join("\n");
+
+  const mapUrl = `https://www.google.com/maps?q=${data.center.lat},${data.center.lon}`;
+  const bboxStr = `${data.bbox.minLat.toFixed(4)}\u2013${data.bbox.maxLat.toFixed(4)} lat, ${data.bbox.minLon.toFixed(4)}\u2013${data.bbox.maxLon.toFixed(4)} lon`;
+
+  const systemRows = data.systems
+    .map((s, i) => `<tr>
+      <td class="num">${i + 1}</td>
+      <td><a href="/bikeshare-systems/${esc(s.system_id)}">${esc(s.name)}</a></td>
+      <td class="mono">${esc(s.system_id)}</td>
+      <td>${esc(s.location)}</td>
+      <td>${esc(s.country_code)}</td>
+      <td>${s.fetched_age ?? "\u2014"}</td>
+    </tr>`)
+    .join("\n");
+
+  const adjacentRows = data.adjacent_tiles
+    .map((t, i) => `<tr>
+      <td class="num">${i + 1}</td>
+      <td><a href="/tiles/${esc(t.boxId)}" class="mono">${esc(t.boxId)}</a></td>
+      <td>${esc(t.city)}</td>
+      <td>${t.center.lat.toFixed(2)}, ${t.center.lon.toFixed(2)}</td>
+      <td class="num">${t.distance_km.toFixed(0)}</td>
+      <td class="num">${t.systems_count}</td>
+    </tr>`)
+    .join("\n");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${esc(data.city)} \u2014 ${esc(data.boxId)}</title>
+  <style>${CSS}${STATUS_CSS}${SYSTEM_DETAIL_CSS}</style>
+</head>
+<body>
+  <main>
+    <h1>${esc(data.city)}</h1>
+    <p class="meta"><code>${esc(data.boxId)}</code> · ${data.systems.length} systems · cohort ${data.cohort >= 0 ? data.cohort : "\u2014"}</p>
+
+    <dl class="info-grid">
+      <dt>Center</dt>
+      <dd><a href="${mapUrl}" target="_blank">${data.center.lat.toFixed(4)}, ${data.center.lon.toFixed(4)}</a></dd>
+      <dt>Bounding Box</dt>
+      <dd>${bboxStr}</dd>
+      <dt>Area</dt>
+      <dd>${data.bbox_area_km2.toLocaleString()} km\u00B2</dd>
+      <dt>Next Crawl</dt>
+      <dd>:${String(data.next_crawl_minute).padStart(2, "0")}</dd>
+    </dl>
+
+    <div class="cards">${summaryCards}</div>
+
+    <h2>Systems (${data.systems.length})</h2>
+    <table>
+      <thead>
+        <tr><th>#</th><th>Name</th><th>System ID</th><th>Location</th><th>Country</th><th>Age</th></tr>
+      </thead>
+      <tbody>${systemRows || '<tr><td colspan="6">No systems</td></tr>'}</tbody>
+    </table>
+
+    <h2>Adjacent Tiles (${data.adjacent_tiles.length})</h2>
+    ${data.adjacent_tiles.length > 0 ? `<table>
+      <thead>
+        <tr><th>#</th><th>Box ID</th><th>City</th><th>Center</th><th>Dist km</th><th>Systems</th></tr>
+      </thead>
+      <tbody>${adjacentRows}</tbody>
+    </table>` : '<p class="dim">No adjacent tiles within 200 km</p>'}
+
+    <p style="margin-top:2rem">
+      <a href="/tiles/${esc(data.boxId)}?format=json">JSON</a> |
+      <a href="/tiles/status?format=html">All Tiles</a> |
+      <a href="/">&larr; Home</a>
+    </p>
+  </main>
 </body>
 </html>`;
 }
