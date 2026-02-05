@@ -19,7 +19,7 @@
 import type { BBox } from "../types/gbfs.js";
 import type { SystemStationData } from "../types/gbfs.js";
 import { extractPoints } from "./geo-tile.js";
-import { haversineKm, computeCentroid, computeBoxBbox } from "./box-assign.js";
+import { haversineKm, computeCentroid, computeBoxBbox, stripOutliers } from "./box-assign.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -53,7 +53,13 @@ export interface MetaBoxAssignment {
  * The result is ~150 bytes vs the full station JSON which can be 10-500KB.
  */
 export function computeSystemMeta(data: SystemStationData): SystemMeta | null {
-  const points = extractPoints(data);
+  const rawPoints = extractPoints(data);
+  if (rawPoints.length === 0) return null;
+
+  // Strip geographic outliers (>500km from system's median) before computing
+  // bbox and centroid. This prevents a single bad station (null island,
+  // wrong continent, lat/lon swap) from inflating the bbox to span continents.
+  const points = stripOutliers(rawPoints);
   if (points.length === 0) return null;
 
   // Count stations vs bikes from the raw data (extractPoints merges them)
@@ -218,11 +224,12 @@ interface CandidateMeta {
 export function assignBoxesFromMeta(
   metas: SystemMeta[],
   targetSize = 5000,
+  mergeDistanceCapKm = 150,
 ): MetaBoxAssignment[] {
   if (metas.length === 0) return [];
 
   const maxSize = Math.ceil(targetSize * 1.3);
-  const MERGE_DISTANCE_CAP_KM = 500;
+  const MAX_BBOX_SPAN_DEG = 20;
 
   // Phase 1: Already grouped — each SystemMeta IS a system group
 
@@ -281,7 +288,14 @@ export function assignBoxesFromMeta(
         other.centroid.lat,
         other.centroid.lon,
       );
-      if (dist > MERGE_DISTANCE_CAP_KM) continue;
+      if (dist > mergeDistanceCapKm) continue;
+
+      // Reject merge if resulting bbox would be too large
+      const candidateBbox = unionBbox(current.bbox, other.bbox);
+      if (
+        (candidateBbox.maxLat - candidateBbox.minLat) > MAX_BBOX_SPAN_DEG ||
+        (candidateBbox.maxLon - candidateBbox.minLon) > MAX_BBOX_SPAN_DEG
+      ) continue;
 
       // Merge
       current.point_count += other.point_count;

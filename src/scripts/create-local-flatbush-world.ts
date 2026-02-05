@@ -14,6 +14,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTile } from "../lib/geo-tile.js";
+import { stripOutliers } from "../lib/box-assign.js";
 import type { StationPoint } from "../types/gbfs.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -66,7 +67,7 @@ async function main() {
   }
 
   // Convert to StationPoint[] for buildTile
-  const points: StationPoint[] = rows.map((r) => ({
+  const allPoints: StationPoint[] = rows.map((r) => ({
     lat: r.lat,
     lon: r.lon,
     id: r.station_id,
@@ -75,6 +76,27 @@ async function main() {
     type: "station" as const,
     capacity: r.capacity,
   }));
+
+  // Strip geographic outliers per system (>500km from median).
+  // Same cleanup applied in box-assign.ts for tile building.
+  const systemGroups = new Map<string, StationPoint[]>();
+  for (const p of allPoints) {
+    let group = systemGroups.get(p.system_id);
+    if (!group) {
+      group = [];
+      systemGroups.set(p.system_id, group);
+    }
+    group.push(p);
+  }
+
+  const points: StationPoint[] = [];
+  let strippedCount = 0;
+  for (const [, group] of systemGroups) {
+    const cleaned = stripOutliers(group);
+    strippedCount += group.length - cleaned.length;
+    points.push(...cleaned);
+  }
+  console.log(`  Stripped ${strippedCount} outlier stations from ${systemGroups.size} systems.`);
 
   console.log("Building KDBush index...");
   const tileBuf = buildTile(points);

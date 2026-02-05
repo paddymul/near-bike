@@ -1,13 +1,15 @@
 /**
- * Geo-query: two-tier KDBush nearest-neighbor search.
+ * Geo-query: two-tier KDBush nearest-neighbor search with multi-tile support.
  *
- * Tier 1: Routes the query to the right box by scanning all box
+ * Tier 1: Routes the query to the best box by scanning all box
  *         metadata for bbox containment, picking the containing box
  *         with the closest center.  Falls back to the nearest box
  *         center if the point is outside all bboxes.
  *
- * Tier 2: The selected box's KDBush (~5000 points) runs the actual kNN
- *         via `around(tileIndex, lon, lat, k)`.
+ * Tier 2: Queries the primary tile's KDBush for kNN, then checks if any
+ *         nearby tiles could contain closer results (by comparing the
+ *         k-th result distance against each tile's bbox distance).
+ *         Queries additional tiles as needed and merges results.
  *
  * Both tiers use the same binary tile format and geokdbush library.
  */
@@ -54,6 +56,21 @@ function isSensibleBbox(bbox: BBox): boolean {
   const latSpan = bbox.maxLat - bbox.minLat;
   const lonSpan = bbox.maxLon - bbox.minLon;
   return latSpan <= MAX_SENSIBLE_BBOX_SPAN && lonSpan <= MAX_SENSIBLE_BBOX_SPAN;
+}
+
+/**
+ * Compute the minimum haversine distance from a point to a bounding box.
+ * Returns 0 if the point is inside the bbox.
+ */
+export function bboxMinDistanceKm(
+  lat: number,
+  lon: number,
+  bbox: BBox,
+): number {
+  const closestLat = Math.max(bbox.minLat, Math.min(bbox.maxLat, lat));
+  const closestLon = Math.max(bbox.minLon, Math.min(bbox.maxLon, lon));
+  if (closestLat === lat && closestLon === lon) return 0;
+  return haversineKm(lat, lon, closestLat, closestLon);
 }
 
 /**
@@ -122,30 +139,17 @@ function resolveBoxKey(
 }
 
 /**
- * Find the k nearest bike stations/vehicles to a given location.
- *
- * @param lat Query latitude
- * @param lon Query longitude
- * @param k Number of results to return
- * @param boxIndex Parsed box-index (KDBush of box centers + metadata)
- * @param loadTile Callback to load a box tile's binary data by key.
- *   Returns null if the tile doesn't exist or can't be loaded.
- *   CLI: reads from disk. Worker: reads from KV.
- * @returns Array of NearestResult sorted by distance (ascending)
+ * Query a single tile for the k nearest results.
+ * Extracted so it can be called per-tile in the multi-tile flow.
  */
-export async function queryNearest(
+async function queryOneTile(
+  tileKey: string,
   lat: number,
   lon: number,
   k: number,
-  boxIndex: BoxIndex,
   loadTile: (key: string) => Promise<ArrayBuffer | null>,
 ): Promise<NearestResult[]> {
-  if (k <= 0) return [];
-
-  const boxKey = resolveBoxKey(lat, lon, boxIndex);
-  if (!boxKey) return [];
-
-  const buffer = await loadTile(boxKey);
+  const buffer = await loadTile(tileKey);
   if (!buffer) return [];
 
   try {
@@ -153,14 +157,11 @@ export async function queryNearest(
     const { systems, types, points } = metadata;
 
     // Build inverse map: original insertion ID → spatial position in coords[].
-    // KDBush.finish() reorders points spatially; ids[spatialPos] = originalId.
-    // around() returns original insertion IDs, but coords[] is in spatial order.
     const idToPos = new Uint32Array(index.ids.length);
     for (let p = 0; p < index.ids.length; p++) {
       idToPos[index.ids[p]] = p;
     }
 
-    // geokdbush.around returns original insertion IDs sorted by distance
     const indices = around(index, lon, lat, k);
 
     const results: NearestResult[] = [];
@@ -183,7 +184,7 @@ export async function queryNearest(
         capacity: meta.cap,
         bikes: meta.bk,
         distance_km: dist,
-        tile_key: boxKey,
+        tile_key: tileKey,
       });
     }
 
@@ -191,4 +192,101 @@ export async function queryNearest(
   } catch {
     return [];
   }
+}
+
+/**
+ * Merge two sorted-by-distance result arrays, keeping the top k.
+ */
+function mergeResults(
+  a: NearestResult[],
+  b: NearestResult[],
+  k: number,
+): NearestResult[] {
+  const combined = [...a, ...b];
+  combined.sort((x, y) => x.distance_km - y.distance_km);
+  return combined.slice(0, k);
+}
+
+/**
+ * Find the k nearest bike stations/vehicles to a given location.
+ *
+ * Uses multi-tile search: queries the primary tile first, then checks
+ * if any nearby tiles could contain closer results. This handles the
+ * case where the nearest station is in an adjacent tile.
+ *
+ * @param lat Query latitude
+ * @param lon Query longitude
+ * @param k Number of results to return
+ * @param boxIndex Parsed box-index (KDBush of box centers + metadata)
+ * @param loadTile Callback to load a box tile's binary data by key.
+ *   Returns null if the tile doesn't exist or can't be loaded.
+ *   CLI: reads from disk. Worker: reads from KV.
+ * @returns Array of NearestResult sorted by distance (ascending)
+ */
+export async function queryNearest(
+  lat: number,
+  lon: number,
+  k: number,
+  boxIndex: BoxIndex,
+  loadTile: (key: string) => Promise<ArrayBuffer | null>,
+): Promise<NearestResult[]> {
+  if (k <= 0) return [];
+
+  // Step 1: Find the primary box
+  const primaryKey = resolveBoxKey(lat, lon, boxIndex);
+  if (!primaryKey) return [];
+
+  // Step 2: Query the primary tile
+  let results = await queryOneTile(primaryKey, lat, lon, k, loadTile);
+
+  // Step 3: Determine search radius — the k-th result distance
+  // If we got fewer than k results, any other tile could have closer results
+  let searchRadius = results.length >= k
+    ? results[results.length - 1]!.distance_km
+    : Infinity;
+
+  // Step 4: Check all other boxes that could contain closer results.
+  // For sensible boxes (bbox ≤40° span): use bbox distance (tight lower bound).
+  // For insensible boxes (outlier-inflated bbox): use centroid distance instead,
+  // since their bbox is meaningless but they still contain real stations.
+  // Without this, insensible tiles become completely invisible to queries.
+  const queried = new Set<string>([primaryKey]);
+
+  // Build inverse map once for centroid lookups on insensible boxes
+  const idToPos = new Uint32Array(boxIndex.index.ids.length);
+  for (let p = 0; p < boxIndex.index.ids.length; p++) {
+    idToPos[boxIndex.index.ids[p]] = p;
+  }
+
+  for (let i = 0; i < boxIndex.metadata.length; i++) {
+    const meta = boxIndex.metadata[i]!;
+    if (queried.has(meta.box)) continue;
+
+    let minDist: number;
+    if (isSensibleBbox(meta.bbox)) {
+      // Tight lower bound: distance from query to nearest bbox edge
+      minDist = bboxMinDistanceKm(lat, lon, meta.bbox);
+    } else {
+      // Insensible bbox — use centroid distance as a rough lower bound.
+      // This is less tight but avoids treating a globe-spanning bbox as "0 km away".
+      const pos = idToPos[i]!;
+      const centerLon = boxIndex.index.coords[2 * pos]!;
+      const centerLat = boxIndex.index.coords[2 * pos + 1]!;
+      minDist = haversineKm(lat, lon, centerLat, centerLon);
+    }
+
+    if (minDist < searchRadius) {
+      queried.add(meta.box);
+      const additional = await queryOneTile(meta.box, lat, lon, k, loadTile);
+      if (additional.length > 0) {
+        results = mergeResults(results, additional, k);
+        // Tighten the search radius after merging
+        if (results.length >= k) {
+          searchRadius = results[results.length - 1]!.distance_km;
+        }
+      }
+    }
+  }
+
+  return results;
 }

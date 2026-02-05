@@ -128,6 +128,36 @@ function splitLargeGroup(
 }
 
 /**
+ * Remove geographic outliers from a system's points.
+ *
+ * Computes the median lat/lon of the system, then removes any points
+ * farther than `maxDistKm` from the median. Uses median (not mean) to
+ * be robust against outliers pulling the center.
+ *
+ * Common causes of outliers in GBFS data:
+ * - Null island (0,0): test or broken stations
+ * - Lat/lon swaps: (2.9, 42.7) instead of (42.7, 2.9)
+ * - Wrong continent: e.g. Montreal station in a Swiss system
+ * - Serialization bugs: "[object Object]" stations at garbage coords
+ */
+export function stripOutliers(
+  points: StationPoint[],
+  maxDistKm = 500,
+): StationPoint[] {
+  if (points.length <= 2) return points;
+
+  // Compute median lat/lon
+  const lats = points.map((p) => p.lat).sort((a, b) => a - b);
+  const lons = points.map((p) => p.lon).sort((a, b) => a - b);
+  const medianLat = lats[Math.floor(lats.length / 2)]!;
+  const medianLon = lons[Math.floor(lons.length / 2)]!;
+
+  return points.filter(
+    (p) => haversineKm(p.lat, p.lon, medianLat, medianLon) <= maxDistKm,
+  );
+}
+
+/**
  * Assign all points to bounding boxes.
  *
  * Keeps GBFS systems together when possible. Large systems are split
@@ -141,11 +171,12 @@ function splitLargeGroup(
 export function assignPointsToBoxes(
   points: StationPoint[],
   targetSize = 5000,
+  mergeDistanceCapKm = 150,
 ): BoxAssignment[] {
   if (points.length === 0) return [];
 
   const maxSize = Math.ceil(targetSize * 1.3);
-  const MERGE_DISTANCE_CAP_KM = 500;
+  const MAX_BBOX_SPAN_DEG = 20;
 
   // Phase 1: Group by system_id
   const systemGroups = new Map<string, StationPoint[]>();
@@ -156,6 +187,17 @@ export function assignPointsToBoxes(
       systemGroups.set(p.system_id, group);
     }
     group.push(p);
+  }
+
+  // Phase 1b: Strip geographic outliers per system.
+  // Removes stations >500km from the system's median location.
+  // This prevents a single bad station (e.g., null island, wrong continent)
+  // from inflating a tile's bbox to span continents.
+  for (const [systemId, group] of systemGroups) {
+    const cleaned = stripOutliers(group);
+    if (cleaned.length > 0) {
+      systemGroups.set(systemId, cleaned);
+    }
   }
 
   // Phase 2: Split large systems, collect candidate groups
@@ -219,7 +261,14 @@ export function assignPointsToBoxes(
         other.centroid.lat,
         other.centroid.lon,
       );
-      if (dist > MERGE_DISTANCE_CAP_KM) continue;
+      if (dist > mergeDistanceCapKm) continue;
+
+      // Reject merge if resulting bbox would be too large
+      const candidateBbox = computeBoxBbox([...current.points, ...other.points], 0);
+      if (
+        (candidateBbox.maxLat - candidateBbox.minLat) > MAX_BBOX_SPAN_DEG ||
+        (candidateBbox.maxLon - candidateBbox.minLon) > MAX_BBOX_SPAN_DEG
+      ) continue;
 
       // Merge
       current.points.push(...other.points);

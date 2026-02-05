@@ -18,6 +18,8 @@
     "create-local-flatbush-world": "tsx src/scripts/create-local-flatbush-world.ts",
     "smoketest-local-vs-live": "tsx src/scripts/smoketest-local-vs-live.ts",
     "ingest-from-parquet": "tsx src/scripts/ingest-from-parquet.ts",
+    "build-local-tiles": "tsx src/scripts/build-local-tiles.ts",
+    "smoketest-single-vs-tiles": "tsx src/scripts/smoketest-single-vs-tiles.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
