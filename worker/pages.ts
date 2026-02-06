@@ -171,7 +171,7 @@ export function nearbyPageHtml(
         (r, i) =>
           `<tr>
             <td>${i + 1}</td>
-            <td>${esc(r.name)}</td>
+            <td><a href="#" class="nav-link" data-lat="${r.lat}" data-lon="${r.lon}" data-name="${esc(r.name)}">${esc(r.name)}</a></td>
             <td>${esc(r.system_id)}</td>
             <td>${esc(r.type)}</td>
             <td>${distDir(lat, lon, r, imperial)}</td>
@@ -200,13 +200,30 @@ export function nearbyPageHtml(
     </table>`;
   }
 
+  const CRUMB_CSS = `
+#crumb-panel{display:none;background:#fff;border:1px solid #ddd;border-radius:6px;padding:1rem;margin-top:1rem;position:relative}
+#crumb-panel.open{display:block}
+#crumb-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem}
+#crumb-header h2{font-size:1rem;margin:0}
+#crumb-endpoints{display:flex;gap:1.5rem;margin-bottom:0.75rem;font-size:0.9rem}
+.crumb-endpoint{display:flex;align-items:center;gap:0.4rem}
+.crumb-dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+.crumb-dot.start{background:#228b22}
+.crumb-dot.station{background:#cc0000}
+#crumb-canvas{width:100%;border:1px solid #eee;border-radius:4px;background:#f9f9f9}
+#crumb-status{font-size:0.8rem;color:#888;margin-top:0.4rem}
+#crumb-actions{display:flex;gap:0.5rem;margin-top:0.5rem}
+#crumb-actions button{padding:0.25rem 0.6rem;font-size:0.8rem;cursor:pointer;border:1px solid #ccc;border-radius:3px;background:#fff}
+#crumb-actions button:hover{background:#f0f0f0}
+`;
+
   return `<!DOCTYPE html>
 <html lang="${locale}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${esc(s.nearby_title)}</title>
-  <style>${CSS}</style>
+  <style>${CSS}${CRUMB_CSS}</style>
 </head>
 <body style="position:relative">
   ${languageSwitcherHtml(locale, url)}
@@ -217,6 +234,23 @@ export function nearbyPageHtml(
       <button id="refresh" style="margin-left:0.5rem" onclick="refresh()">&#x21bb; ${esc(s.refresh)}</button>
     </p>
     ${body}
+
+    <div id="crumb-panel">
+      <div id="crumb-header">
+        <h2>${esc(s.navigate)}</h2>
+        <button onclick="closeCrumbs()" title="${esc(s.close)}">&times;</button>
+      </div>
+      <div id="crumb-endpoints">
+        <span class="crumb-endpoint"><span class="crumb-dot start"></span> <span id="crumb-start-label">${esc(s.start)}</span></span>
+        <span class="crumb-endpoint"><span class="crumb-dot station"></span> <span id="crumb-station-label"></span></span>
+      </div>
+      <canvas id="crumb-canvas" height="300"></canvas>
+      <div id="crumb-status">${esc(s.waiting_gps)}</div>
+      <div id="crumb-actions">
+        <button onclick="clearCrumbs()">${esc(s.clear_crumbs)}</button>
+      </div>
+    </div>
+
     <p style="margin-top:1rem"><a href="/${locale !== "en" ? `?lang=${locale}` : ""}">&larr; ${esc(s.back)}</a></p>
   </main>
   <script>
@@ -241,6 +275,207 @@ export function nearbyPageHtml(
         { enableHighAccuracy: false, timeout: 10000 }
       );
     }
+
+    // ── Breadcrumb navigation ──────────────────────────────────
+    var crumbState = null; // { startLat, startLon, stationLat, stationLon, stationName, crumbs: [{lat,lon}], watchId, intervalId }
+    var imperial = ${imperial};
+
+    function openCrumbs(stationLat, stationLon, stationName) {
+      // Stop any existing tracking
+      if (crumbState) stopTracking();
+
+      crumbState = {
+        startLat: ${lat}, startLon: ${lon},
+        stationLat: stationLat, stationLon: stationLon,
+        stationName: stationName,
+        crumbs: [],
+        watchId: null, intervalId: null
+      };
+
+      document.getElementById('crumb-station-label').textContent = stationName;
+      document.getElementById('crumb-status').textContent = ${JSON.stringify(s.waiting_gps)};
+      document.getElementById('crumb-panel').classList.add('open');
+      drawCanvas();
+      startTracking();
+    }
+
+    function closeCrumbs() {
+      stopTracking();
+      document.getElementById('crumb-panel').classList.remove('open');
+      crumbState = null;
+    }
+
+    function clearCrumbs() {
+      if (!crumbState) return;
+      crumbState.crumbs = [];
+      drawCanvas();
+      document.getElementById('crumb-status').textContent = ${JSON.stringify(s.waiting_gps)};
+    }
+
+    function stopTracking() {
+      if (!crumbState) return;
+      if (crumbState.intervalId) clearInterval(crumbState.intervalId);
+      crumbState.intervalId = null;
+    }
+
+    function startTracking() {
+      if (!navigator.geolocation || !crumbState) return;
+      // Take first reading immediately
+      pingGps();
+      // Then every 60 seconds
+      crumbState.intervalId = setInterval(pingGps, 60000);
+    }
+
+    function pingGps() {
+      if (!crumbState) return;
+      navigator.geolocation.getCurrentPosition(
+        function(pos) {
+          if (!crumbState) return;
+          var c = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+          crumbState.crumbs.push(c);
+          // Update start position to latest GPS for live tracking
+          crumbState.startLat = c.lat;
+          crumbState.startLon = c.lon;
+          drawCanvas();
+          var d = haversineDist(c.lat, c.lon, crumbState.stationLat, crumbState.stationLon);
+          document.getElementById('crumb-status').textContent =
+            crumbState.crumbs.length + ' crumb' + (crumbState.crumbs.length !== 1 ? 's' : '') +
+            ' \u00b7 ' + formatDist(d);
+        },
+        function() {
+          document.getElementById('crumb-status').textContent = ${JSON.stringify(s.location_denied_btn)};
+        },
+        { enableHighAccuracy: true, timeout: 15000 }
+      );
+    }
+
+    function haversineDist(lat1, lon1, lat2, lon2) {
+      var R = 6371;
+      var dLat = (lat2 - lat1) * Math.PI / 180;
+      var dLon = (lon2 - lon1) * Math.PI / 180;
+      var a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+              Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+              Math.sin(dLon/2) * Math.sin(dLon/2);
+      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function formatDist(km) {
+      if (imperial) {
+        var feet = km * 3280.84;
+        if (feet < 5280) return Math.round(feet) + 'ft';
+        return (km * 0.621371).toFixed(1) + 'mi';
+      }
+      var m = km * 1000;
+      if (m < 1000) return Math.round(m) + 'm';
+      return km.toFixed(1) + 'km';
+    }
+
+    function drawCanvas() {
+      if (!crumbState) return;
+      var canvas = document.getElementById('crumb-canvas');
+      var ctx = canvas.getContext('2d');
+      // Set canvas pixel size to match CSS size
+      var rect = canvas.getBoundingClientRect();
+      canvas.width = rect.width * (window.devicePixelRatio || 1);
+      canvas.height = 300 * (window.devicePixelRatio || 1);
+      ctx.scale(window.devicePixelRatio || 1, window.devicePixelRatio || 1);
+      var W = rect.width;
+      var H = 300;
+
+      ctx.clearRect(0, 0, W, H);
+
+      // Collect all points for bounding box
+      var pts = [
+        { lat: crumbState.startLat, lon: crumbState.startLon },
+        { lat: crumbState.stationLat, lon: crumbState.stationLon }
+      ];
+      for (var i = 0; i < crumbState.crumbs.length; i++) {
+        pts.push(crumbState.crumbs[i]);
+      }
+
+      var minLat = pts[0].lat, maxLat = pts[0].lat;
+      var minLon = pts[0].lon, maxLon = pts[0].lon;
+      for (var i = 1; i < pts.length; i++) {
+        if (pts[i].lat < minLat) minLat = pts[i].lat;
+        if (pts[i].lat > maxLat) maxLat = pts[i].lat;
+        if (pts[i].lon < minLon) minLon = pts[i].lon;
+        if (pts[i].lon > maxLon) maxLon = pts[i].lon;
+      }
+
+      // Add 20% padding
+      var latSpan = maxLat - minLat || 0.001;
+      var lonSpan = maxLon - minLon || 0.001;
+      var pad = 0.2;
+      minLat -= latSpan * pad; maxLat += latSpan * pad;
+      minLon -= lonSpan * pad; maxLon += lonSpan * pad;
+      latSpan = maxLat - minLat;
+      lonSpan = maxLon - minLon;
+
+      // Project lat/lon to canvas x/y (lon→x, lat→y inverted)
+      function toX(lon) { return ((lon - minLon) / lonSpan) * W; }
+      function toY(lat) { return H - ((lat - minLat) / latSpan) * H; }
+
+      // Draw crumb trail (line connecting crumbs)
+      if (crumbState.crumbs.length > 1) {
+        ctx.beginPath();
+        ctx.strokeStyle = '#999';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 4]);
+        ctx.moveTo(toX(crumbState.crumbs[0].lon), toY(crumbState.crumbs[0].lat));
+        for (var i = 1; i < crumbState.crumbs.length; i++) {
+          ctx.lineTo(toX(crumbState.crumbs[i].lon), toY(crumbState.crumbs[i].lat));
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Draw crumb dots
+      for (var i = 0; i < crumbState.crumbs.length; i++) {
+        var cx = toX(crumbState.crumbs[i].lon);
+        var cy = toY(crumbState.crumbs[i].lat);
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3, 0, 2 * Math.PI);
+        ctx.fillStyle = '#666';
+        ctx.fill();
+      }
+
+      // Draw start marker (green)
+      var sx = toX(crumbState.startLon);
+      var sy = toY(crumbState.startLat);
+      ctx.beginPath();
+      ctx.arc(sx, sy, 7, 0, 2 * Math.PI);
+      ctx.fillStyle = '#228b22';
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 9px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('S', sx, sy);
+
+      // Draw station marker (red)
+      var dx = toX(crumbState.stationLon);
+      var dy = toY(crumbState.stationLat);
+      ctx.beginPath();
+      ctx.arc(dx, dy, 7, 0, 2 * Math.PI);
+      ctx.fillStyle = '#cc0000';
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 9px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('B', dx, dy);
+    }
+
+    // Wire up station name clicks
+    document.querySelectorAll('.nav-link').forEach(function(link) {
+      link.addEventListener('click', function(e) {
+        e.preventDefault();
+        var lat = parseFloat(this.getAttribute('data-lat'));
+        var lon = parseFloat(this.getAttribute('data-lon'));
+        var name = this.getAttribute('data-name');
+        openCrumbs(lat, lon, name);
+      });
+    });
   </script>
 </body>
 </html>`;

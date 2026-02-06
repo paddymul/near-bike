@@ -61,6 +61,14 @@ export interface Translations {
 
   // Language switcher
   language: string;
+
+  // Breadcrumb navigation
+  navigate: string;
+  start: string;
+  station: string;
+  clear_crumbs: string;
+  close: string;
+  waiting_gps: string;
 }
 
 const en: Translations = {
@@ -92,6 +100,13 @@ const en: Translations = {
   error_title: "Error",
 
   language: "Language",
+
+  navigate: "Navigate",
+  start: "Start",
+  station: "Station",
+  clear_crumbs: "Clear crumbs",
+  close: "Close",
+  waiting_gps: "Waiting for GPS\u2026",
 };
 
 const enUS: Translations = { ...en };
@@ -125,6 +140,13 @@ const es: Translations = {
   error_title: "Error",
 
   language: "Idioma",
+
+  navigate: "Navegar",
+  start: "Inicio",
+  station: "Estacion",
+  clear_crumbs: "Borrar migas",
+  close: "Cerrar",
+  waiting_gps: "Esperando GPS\u2026",
 };
 
 const fr: Translations = {
@@ -156,6 +178,13 @@ const fr: Translations = {
   error_title: "Erreur",
 
   language: "Langue",
+
+  navigate: "Naviguer",
+  start: "Depart",
+  station: "Station",
+  clear_crumbs: "Effacer les miettes",
+  close: "Fermer",
+  waiting_gps: "En attente du GPS\u2026",
 };
 
 const de: Translations = {
@@ -187,6 +216,13 @@ const de: Translations = {
   error_title: "Fehler",
 
   language: "Sprache",
+
+  navigate: "Navigieren",
+  start: "Start",
+  station: "Station",
+  clear_crumbs: "Krumen loschen",
+  close: "Schliessen",
+  waiting_gps: "Warte auf GPS\u2026",
 };
 
 const nl: Translations = {
@@ -218,6 +254,13 @@ const nl: Translations = {
   error_title: "Fout",
 
   language: "Taal",
+
+  navigate: "Navigeren",
+  start: "Start",
+  station: "Station",
+  clear_crumbs: "Kruimels wissen",
+  close: "Sluiten",
+  waiting_gps: "Wachten op GPS\u2026",
 };
 
 const sv: Translations = {
@@ -249,6 +292,13 @@ const sv: Translations = {
   error_title: "Fel",
 
   language: "Sprak",
+
+  navigate: "Navigera",
+  start: "Start",
+  station: "Station",
+  clear_crumbs: "Rensa smulor",
+  close: "Stang",
+  waiting_gps: "Vantar pa GPS\u2026",
 };
 
 const no: Translations = {
@@ -280,6 +330,13 @@ const no: Translations = {
   error_title: "Feil",
 
   language: "Sprak",
+
+  navigate: "Naviger",
+  start: "Start",
+  station: "Stasjon",
+  clear_crumbs: "Slett smulene",
+  close: "Lukk",
+  waiting_gps: "Venter pa GPS\u2026",
 };
 
 const TRANSLATIONS: Record<Locale, Translations> = {
