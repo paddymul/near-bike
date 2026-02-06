@@ -52,6 +52,7 @@ import {
   type TileDetailData,
   type BikeshareSystemData,
 } from "./pages.js";
+import { resolveLocale } from "./i18n.js";
 import { haversineKm } from "../src/lib/box-assign.js";
 import { runPlanner } from "./planner.js";
 import { handleTileCrawl } from "./tile-crawl.js";
@@ -416,16 +417,18 @@ async function handleGetNearest(
 async function handleNearbyPage(
   kv: KVNamespace,
   url: URL,
+  request: Request,
 ): Promise<Response> {
+  const locale = resolveLocale(url, request);
   const lat = parseFloat(url.searchParams.get("lat") ?? "");
   const lon = parseFloat(url.searchParams.get("lon") ?? "");
 
   if (!isFinite(lat) || !isFinite(lon)) {
-    return html(errorPageHtml("Missing or invalid lat/lon parameters."), 400);
+    return html(errorPageHtml("Missing or invalid lat/lon parameters.", locale), 400);
   }
   if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
     return html(
-      errorPageHtml("lat must be [-90,90], lon must be [-180,180]."),
+      errorPageHtml("lat must be [-90,90], lon must be [-180,180].", locale),
       400,
     );
   }
@@ -433,7 +436,7 @@ async function handleNearbyPage(
   const boxIndexBuf = await kv.get(KV_BOX_INDEX, { type: "arrayBuffer" });
   if (!boxIndexBuf) {
     return html(
-      errorPageHtml("Tile index not yet loaded. Try again later."),
+      errorPageHtml("Tile index not yet loaded. Try again later.", locale),
       503,
     );
   }
@@ -459,6 +462,8 @@ async function handleNearbyPage(
       })),
       lat,
       lon,
+      locale,
+      url,
     ),
   );
 }
@@ -1279,9 +1284,9 @@ export default {
 
     switch (route.handler) {
       case "landingPage":
-        return html(landingPageHtml());
+        return html(landingPageHtml(resolveLocale(url, request), url));
       case "nearbyPage":
-        return handleNearbyPage(env.GBFS_KV, url);
+        return handleNearbyPage(env.GBFS_KV, url, request);
       case "apiIndex":
         return json({
           routes: [

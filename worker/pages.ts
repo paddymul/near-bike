@@ -5,6 +5,13 @@
  * The only client-side JS is the geolocation snippet on the landing page.
  */
 
+import {
+  type Locale,
+  t,
+  useImperial,
+  languageSwitcherHtml,
+} from "./i18n.js";
+
 // ── Shared ──────────────────────────────────────────────────────────
 
 const CSS = `
@@ -27,6 +34,8 @@ a { color: #0066cc; }
 input { padding: 0.3rem 0.5rem; margin: 0 0.5rem; }
 button { padding: 0.3rem 1rem; cursor: pointer; }
 form { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.lang-switcher { position: absolute; top: 1rem; right: 1rem; }
+.lang-switcher select { padding: 0.25rem 0.4rem; font-size: 0.85rem; border: 1px solid #ccc; border-radius: 4px; background: #fff; }
 `;
 
 /** HTML-escape a string to prevent XSS from third-party GBFS data. */
@@ -40,40 +49,44 @@ function esc(s: string): string {
 
 // ── Landing page ────────────────────────────────────────────────────
 
-export function landingPageHtml(): string {
+export function landingPageHtml(locale: Locale, url: URL): string {
+  const s = t(locale);
+  const langParam = locale !== "en" ? `&lang=${locale}` : "";
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${locale}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Closest Bike</title>
+  <title>${esc(s.title)}</title>
   <style>${CSS}</style>
 </head>
-<body>
+<body style="position:relative">
+  ${languageSwitcherHtml(locale, url)}
   <main>
-    <h1>Closest Bike</h1>
-    <p id="status">Requesting your location&hellip;</p>
+    <h1>${esc(s.title)}</h1>
+    <p id="status">${esc(s.requesting_location)}</p>
     <form id="manual" style="display:none" action="/nearby" method="GET">
-      <label>Lat <input name="lat" type="number" step="any" required></label>
-      <label>Lon <input name="lon" type="number" step="any" required></label>
-      <button type="submit">Search</button>
+      ${langParam ? `<input type="hidden" name="lang" value="${locale}">` : ""}
+      <label>${esc(s.lat_label)} <input name="lat" type="number" step="any" required></label>
+      <label>${esc(s.lon_label)} <input name="lon" type="number" step="any" required></label>
+      <button type="submit">${esc(s.search)}</button>
     </form>
   </main>
   <script>
     var status = document.getElementById('status');
     var manual = document.getElementById('manual');
     if (!navigator.geolocation) {
-      status.textContent = 'Geolocation is not supported by your browser.';
+      status.textContent = ${JSON.stringify(s.geolocation_unsupported)};
       manual.style.display = '';
     } else {
       navigator.geolocation.getCurrentPosition(
         function(pos) {
           var lat = pos.coords.latitude.toFixed(6);
           var lon = pos.coords.longitude.toFixed(6);
-          window.location.href = '/nearby?lat=' + lat + '&lon=' + lon;
+          window.location.href = '/nearby?lat=' + lat + '&lon=' + lon + '${langParam}';
         },
         function() {
-          status.textContent = 'Location access denied. Enter coordinates manually:';
+          status.textContent = ${JSON.stringify(s.location_denied)};
           manual.style.display = '';
         },
         { enableHighAccuracy: false, timeout: 10000 }
@@ -118,12 +131,21 @@ function compassDir(deg: number): string {
   return COMPASS[Math.round(deg / 22.5) % 16]!;
 }
 
-/** Format distance + direction, e.g. "300m WSW" or "1.2km NE". */
-function distDir(queryLat: number, queryLon: number, r: NearbyResult): string {
+/** Format distance + direction, e.g. "300m WSW" or "1.2km NE" (metric) / "980ft WSW" or "0.7mi NE" (imperial). */
+function distDir(queryLat: number, queryLon: number, r: NearbyResult, imperial: boolean): string {
   const meters = r.distance_km * 1000;
-  const dist = meters < 1000
-    ? `${Math.round(meters)}m`
-    : `${r.distance_km}km`;
+  let dist: string;
+  if (imperial) {
+    const feet = meters * 3.28084;
+    const miles = r.distance_km * 0.621371;
+    dist = feet < 5280
+      ? `${Math.round(feet)}ft`
+      : `${miles.toFixed(1)}mi`;
+  } else {
+    dist = meters < 1000
+      ? `${Math.round(meters)}m`
+      : `${r.distance_km}km`;
+  }
   if (meters < 5) return dist; // too close for meaningful direction
   const dir = compassDir(bearing(queryLat, queryLon, r.lat, r.lon));
   return `${dist} ${dir}`;
@@ -133,11 +155,16 @@ export function nearbyPageHtml(
   results: NearbyResult[],
   lat: number,
   lon: number,
+  locale: Locale,
+  url: URL,
 ): string {
+  const s = t(locale);
+  const imperial = useImperial(locale);
+  const langParam = locale !== "en" ? `&lang=${locale}` : "";
   let body: string;
 
   if (results.length === 0) {
-    body = `<p>No stations found nearby.</p>`;
+    body = `<p>${esc(s.no_stations)}</p>`;
   } else {
     const rows = results
       .map(
@@ -147,7 +174,7 @@ export function nearbyPageHtml(
             <td>${esc(r.name)}</td>
             <td>${esc(r.system_id)}</td>
             <td>${esc(r.type)}</td>
-            <td>${distDir(lat, lon, r)}</td>
+            <td>${distDir(lat, lon, r, imperial)}</td>
             <td>${r.bikes ?? "\u2014"}</td>
             <td>${r.docks ?? "\u2014"}</td>
           </tr>`,
@@ -158,13 +185,13 @@ export function nearbyPageHtml(
     <table>
       <thead>
         <tr>
-          <th>#</th>
-          <th>Name</th>
-          <th>System</th>
-          <th>Type</th>
-          <th>Distance</th>
-          <th>Bikes</th>
-          <th>Docks</th>
+          <th>${s.th_num}</th>
+          <th>${esc(s.th_name)}</th>
+          <th>${esc(s.th_system)}</th>
+          <th>${esc(s.th_type)}</th>
+          <th>${esc(s.th_distance)}</th>
+          <th>${esc(s.th_bikes)}</th>
+          <th>${esc(s.th_docks)}</th>
         </tr>
       </thead>
       <tbody>
@@ -174,40 +201,41 @@ export function nearbyPageHtml(
   }
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${locale}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nearby Bikes</title>
+  <title>${esc(s.nearby_title)}</title>
   <style>${CSS}</style>
 </head>
-<body>
+<body style="position:relative">
+  ${languageSwitcherHtml(locale, url)}
   <main>
-    <h1>Nearby Bikes</h1>
+    <h1>${esc(s.nearby_title)}</h1>
     <p>
-      ${results.length} results near ${lat.toFixed(4)}, ${lon.toFixed(4)}
-      <button id="refresh" style="margin-left:0.5rem" onclick="refresh()">&#x21bb; Refresh</button>
+      ${results.length} ${esc(s.results_near)} ${lat.toFixed(4)}, ${lon.toFixed(4)}
+      <button id="refresh" style="margin-left:0.5rem" onclick="refresh()">&#x21bb; ${esc(s.refresh)}</button>
     </p>
     ${body}
-    <p style="margin-top:1rem"><a href="/">&larr; Back</a></p>
+    <p style="margin-top:1rem"><a href="/${locale !== "en" ? `?lang=${locale}` : ""}">&larr; ${esc(s.back)}</a></p>
   </main>
   <script>
     function refresh() {
       var btn = document.getElementById('refresh');
       btn.disabled = true;
-      btn.textContent = 'Locating\u2026';
+      btn.textContent = ${JSON.stringify(s.locating)};
       if (!navigator.geolocation) {
-        btn.textContent = 'No geolocation';
+        btn.textContent = ${JSON.stringify(s.no_geolocation)};
         return;
       }
       navigator.geolocation.getCurrentPosition(
         function(pos) {
           var lat = pos.coords.latitude.toFixed(6);
           var lon = pos.coords.longitude.toFixed(6);
-          window.location.href = '/nearby?lat=' + lat + '&lon=' + lon;
+          window.location.href = '/nearby?lat=' + lat + '&lon=' + lon + '${langParam}';
         },
         function() {
-          btn.textContent = 'Location denied';
+          btn.textContent = ${JSON.stringify(s.location_denied_btn)};
           btn.disabled = false;
         },
         { enableHighAccuracy: false, timeout: 10000 }
@@ -977,20 +1005,21 @@ export function tileDetailPageHtml(data: TileDetailData): string {
 
 // ── Error page ──────────────────────────────────────────────────────
 
-export function errorPageHtml(message: string): string {
+export function errorPageHtml(message: string, locale: Locale = "en"): string {
+  const s = t(locale);
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${locale}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Error</title>
+  <title>${esc(s.error_title)}</title>
   <style>${CSS}</style>
 </head>
 <body>
   <main>
-    <h1>Error</h1>
+    <h1>${esc(s.error_title)}</h1>
     <p>${esc(message)}</p>
-    <p><a href="/">&larr; Back</a></p>
+    <p><a href="/">&larr; ${esc(s.back)}</a></p>
   </main>
 </body>
 </html>`;
