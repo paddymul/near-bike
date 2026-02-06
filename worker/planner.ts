@@ -1,13 +1,18 @@
 /**
- * Daily planner for tile-based crawl architecture.
+ * Planner for tile-based crawl architecture (runs 4x/day).
  *
  * Reads the systems catalog + station data from KV, runs box assignment,
  * and writes out:
  *   - tile-meta:{boxId} for each tile (self-contained crawl manifest)
  *   - tile-cohorts (modulo scheduling map)
  *   - tile:box-index (spatial routing index for queries)
+ *   - all-system-meta (consolidated SystemMeta blob from tile-cache data)
  *
- * Triggered by the daily cron (0 3 * * *) after catalog refresh,
+ * Split-system detection: systems that appear in multiple tiles are flagged
+ * shared: true in tile-meta. These use station:{id} KV keys instead of
+ * tile-cache for caching (since they need to be readable from multiple tiles).
+ *
+ * Triggered by the cron (every 6 hours) after catalog refresh,
  * or manually via /planner/run.
  *
  * Also used by /ingest/init for cold-start setup (same logic, but
@@ -16,24 +21,29 @@
 
 import {
   assignBoxesFromMeta,
+  computeSystemMeta,
   type SystemMeta,
   type MetaBoxAssignment,
 } from "../src/lib/box-assign-meta.js";
 import { buildBoxIndex } from "../src/lib/geo-tile.js";
 import type { BoxAssignment } from "../src/lib/box-assign.js";
-import type { StationPoint } from "../src/types/gbfs.js";
+import type { StationPoint, SystemStationData } from "../src/types/gbfs.js";
 import {
   assignCohorts,
   systemToTileInfo,
   kvTileMetaKey,
-  kvSystemMetaKey,
+  kvStationKey,
+  kvTileCacheKey,
+  KV_TILE_CACHE_PREFIX,
   type TileMeta,
+  type TileSystemInfo,
   type TileCohortMap,
   KV_TILE_COHORTS,
   KV_TILE_META_PREFIX,
   KV_BOX_INDEX,
   KV_SYSTEMS_CATALOG,
 } from "../src/lib/tile-scheduling.js";
+import type { TileCache } from "./tile-crawl.js";
 import type { SystemsCatalog, GbfsSystem } from "../src/types/gbfs.js";
 import { getDeadSystems } from "../src/lib/dead-systems.js";
 
@@ -217,22 +227,42 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   const boxes = metas.length > 0 ? assignBoxesFromMeta(metas) : [];
   const allBoxIds: string[] = boxes.map((b) => b.boxId);
 
+  // Detect split systems: count how many boxes each system_id appears in.
+  // Systems in >1 box get shared: true so tile-crawl uses station:{id} KV keys.
+  const systemBoxCount = new Map<string, number>();
+  for (const box of boxes) {
+    for (const id of box.system_ids) {
+      systemBoxCount.set(id, (systemBoxCount.get(id) ?? 0) + 1);
+    }
+  }
+  const sharedSystemIds = new Set<string>();
+  for (const [id, count] of systemBoxCount) {
+    if (count > 1) sharedSystemIds.add(id);
+  }
+
   // Step 4a: Write tile-meta for geographic boxes (crawled systems)
   for (let i = 0; i < boxes.length; i += BATCH_SIZE) {
     const batch = boxes.slice(i, i + BATCH_SIZE);
     await Promise.all(
       batch.map((box) => {
+        const systems: TileSystemInfo[] = box.system_ids
+          .filter((id) => !deadSystemIds.has(id))
+          .map((id) => {
+            const sys = systemMap.get(id);
+            if (!sys) return null;
+            const info = systemToTileInfo(sys);
+            if (sharedSystemIds.has(id)) {
+              info.shared = true;
+            }
+            return info;
+          })
+          .filter((s): s is NonNullable<typeof s> => s !== null);
+
         const tileMeta: TileMeta = {
           boxId: box.boxId,
           bbox: box.bbox,
           center: box.center,
-          systems: box.system_ids
-            .filter((id) => !deadSystemIds.has(id))
-            .map((id) => {
-              const sys = systemMap.get(id);
-              return sys ? systemToTileInfo(sys) : null;
-            })
-            .filter((s): s is NonNullable<typeof s> => s !== null),
+          systems,
         };
         tilesWritten++;
         return kv.put(kvTileMetaKey(box.boxId), JSON.stringify(tileMeta));
@@ -298,10 +328,87 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   const indexBuffer = buildBoxIndex(boxAssignments);
   await kv.put(KV_BOX_INDEX, indexBuffer);
 
+  // Step 8: Compute all-system-meta from tile-cache + shared station keys.
+  // This replaces per-crawl system-meta writes — the planner is the single
+  // writer of the all-system-meta blob.
+  await computeAndWriteAllSystemMeta(kv, allBoxIds, sharedSystemIds);
+
   return {
     total_boxes: allBoxIds.length,
     total_systems: metas.length + uncrawledSystemIds.length,
     dead_systems_excluded: deadSystemIds.size,
     tiles_written: tilesWritten,
   };
+}
+
+// ── System-meta computation ─────────────────────────────────────────
+
+/**
+ * Read tile-cache keys and shared station keys, compute SystemMeta
+ * for each system, and write a consolidated all-system-meta blob.
+ *
+ * This runs 4x/day as part of the planner — no per-crawl meta writes needed.
+ */
+async function computeAndWriteAllSystemMeta(
+  kv: KVNamespace,
+  allBoxIds: string[],
+  sharedSystemIds: Set<string>,
+): Promise<void> {
+  const BATCH = 50;
+  const allMeta: Record<string, SystemMeta> = {};
+  const seen = new Set<string>();
+
+  // Read tile-cache keys in batches and extract SystemStationData for each system
+  for (let i = 0; i < allBoxIds.length; i += BATCH) {
+    const batch = allBoxIds.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map((boxId) => kv.get(kvTileCacheKey(boxId))),
+    );
+
+    for (const raw of results) {
+      if (!raw) continue;
+      try {
+        const cache = JSON.parse(raw) as TileCache;
+        for (const [systemId, stationData] of Object.entries(cache)) {
+          if (seen.has(systemId)) continue;
+          seen.add(systemId);
+          const meta = computeSystemMeta(stationData);
+          if (meta) {
+            allMeta[systemId] = meta;
+          }
+        }
+      } catch {
+        // Invalid tile-cache — skip
+      }
+    }
+  }
+
+  // Read shared systems from station:{id} keys
+  const sharedIds = [...sharedSystemIds].filter((id) => !seen.has(id));
+  for (let i = 0; i < sharedIds.length; i += BATCH) {
+    const batch = sharedIds.slice(i, i + BATCH);
+    const results = await Promise.all(
+      batch.map((id) => kv.get(kvStationKey(id))),
+    );
+
+    for (let j = 0; j < batch.length; j++) {
+      const raw = results[j];
+      const systemId = batch[j]!;
+      if (!raw) continue;
+      try {
+        const stationData = JSON.parse(raw) as SystemStationData;
+        const meta = computeSystemMeta(stationData);
+        if (meta) {
+          allMeta[systemId] = meta;
+        }
+      } catch {
+        // Invalid — skip
+      }
+    }
+  }
+
+  // Write consolidated blob
+  if (Object.keys(allMeta).length > 0) {
+    await kv.put("all-system-meta", JSON.stringify(allMeta));
+  }
 }

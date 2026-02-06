@@ -25,8 +25,8 @@
  *   GET /planner/run                   — run planner (daily replan)
  *
  * Crons:
- *   * * * * *     — every minute: modulo enqueue (minute % 5 → ~30 tiles)
- *   0 3 * * *     — daily: refresh catalog + replan
+ *   every minute  — modulo enqueue (minute % 15 → ~10 tiles)
+ *   every 6 hours — refresh catalog + probe dead + replan + meta
  */
 
 import { fetchSystemsCatalog } from "../src/lib/fetch-systems-catalog.js";
@@ -62,6 +62,7 @@ import {
   kvSystemMetaKey,
   kvTileKey,
   kvTileMetaKey,
+  kvTileCacheKey,
   KV_TILE_COHORTS,
   KV_BOX_INDEX,
   KV_SYSTEMS_CATALOG,
@@ -71,6 +72,7 @@ import {
   type TileMeta,
 } from "../src/lib/tile-scheduling.js";
 import { computeSystemMeta, type SystemMeta } from "../src/lib/box-assign-meta.js";
+import type { TileCache } from "./tile-crawl.js";
 import { probeDeadSystems } from "../src/lib/dead-systems.js";
 import type {
   SystemsCatalog,
@@ -208,14 +210,6 @@ async function handleGetStation(
   await kv.put(kvStationKey(systemId), JSON.stringify(data), {
     expirationTtl: 86400,
   });
-
-  // Also write system-meta for the planner
-  const meta = computeSystemMeta(data);
-  if (meta) {
-    await kv.put(kvSystemMetaKey(systemId), JSON.stringify(meta), {
-      expirationTtl: 86400,
-    });
-  }
 
   return json(data);
 }
@@ -819,41 +813,27 @@ async function handleIngestStatus(env: Env, url: URL, request: Request): Promise
   }
   const totalSystems = allSystemIds.size;
 
-  // Use kv.list() to count station keys - paginate to get all
-  const crawledSystemIds = new Set<string>();
-  let stationCursor: string | undefined;
-  do {
-    const stationList = await kv.list({ prefix: "station:", cursor: stationCursor });
-    for (const key of stationList.keys) {
-      crawledSystemIds.add(key.name.replace("station:", ""));
-    }
-    stationCursor = stationList.list_complete ? undefined : stationList.cursor;
-  } while (stationCursor);
+  // Use all-system-meta blob to determine crawled systems (1 KV read vs paginated list)
+  const allMetaRaw = await kv.get("all-system-meta");
+  const crawledSystemMeta: Record<string, SystemMeta> = allMetaRaw
+    ? (() => { try { return JSON.parse(allMetaRaw) as Record<string, SystemMeta>; } catch { return {}; } })()
+    : {};
+  const crawledSystemIds = new Set(Object.keys(crawledSystemMeta));
   const fetchedCount = crawledSystemIds.size;
   const neverFetchedIds = [...allSystemIds].filter((id) => !crawledSystemIds.has(id));
 
-  // Sample a subset of station data for recent crawls display (limit to 100)
+  // Build recent crawls from system-meta (lightweight, no full station data reads)
   const recentCrawls: IngestStatusData["recent_crawls"] = [];
-  const sampleIds = [...crawledSystemIds].slice(0, 100);
-  for (let i = 0; i < sampleIds.length; i += BATCH) {
-    const batch = sampleIds.slice(i, i + BATCH);
-    const results = await Promise.all(
-      batch.map((id) => kv.get(kvStationKey(id))),
-    );
-    for (let j = 0; j < batch.length; j++) {
-      const raw = results[j];
-      const sysId = batch[j]!;
-      if (raw) {
-        const data = JSON.parse(raw) as SystemStationData;
-        recentCrawls.push({
-          system_id: sysId,
-          last_success_at: data.fetched_at,
-          age: timeAgo(data.fetched_at),
-          host: null,
-          consecutive_fails: 0,
-          last_content_hash: null,
-        });
-      }
+  for (const [sysId, meta] of Object.entries(crawledSystemMeta)) {
+    if (meta.fetched_at) {
+      recentCrawls.push({
+        system_id: sysId,
+        last_success_at: meta.fetched_at,
+        age: timeAgo(meta.fetched_at),
+        host: null,
+        consecutive_fails: 0,
+        last_content_hash: null,
+      });
     }
   }
 
@@ -913,86 +893,35 @@ async function handleSystemsStatus(env: Env, url: URL, request: Request): Promis
     catalogMap.set(sys.system_id, sys);
   }
 
-  // Use kv.list() to find which systems have station data - paginate to get all
-  const crawledIds = new Set<string>();
-  let listCursor: string | undefined;
-  do {
-    const stationList = await kv.list({ prefix: "station:", cursor: listCursor });
-    for (const key of stationList.keys) {
-      crawledIds.add(key.name.replace("station:", ""));
-    }
-    listCursor = stationList.list_complete ? undefined : stationList.cursor;
-  } while (listCursor);
+  // Use all-system-meta blob for crawled system info (1 KV read vs paginated list + station reads)
+  const allMetaRaw = await kv.get("all-system-meta");
+  const crawledMeta: Record<string, SystemMeta> = allMetaRaw
+    ? (() => { try { return JSON.parse(allMetaRaw) as Record<string, SystemMeta>; } catch { return {}; } })()
+    : {};
+  const crawledIds = new Set(Object.keys(crawledMeta));
 
   const crawled = crawledIds.size;
   const neverFetched = catalog.systems.length - crawled;
 
-  // Sample up to 300 station records for display details
-  const BATCH = 50;
-  const MAX_SAMPLE = 300;
-  const stationDataMap = new Map<string, SystemStationData>();
-  const sampleIds = [...crawledIds].slice(0, MAX_SAMPLE);
-
-  for (let i = 0; i < sampleIds.length; i += BATCH) {
-    const batch = sampleIds.slice(i, i + BATCH);
-    const results = await Promise.all(
-      batch.map((id) => kv.get(kvStationKey(id))),
-    );
-    for (let j = 0; j < batch.length; j++) {
-      if (results[j]) {
-        stationDataMap.set(batch[j]!, JSON.parse(results[j]!) as SystemStationData);
-      }
-    }
-  }
-
   const systems: SystemsPageData["systems"] = [];
 
   for (const [id, cat] of catalogMap) {
-    const data = stationDataMap.get(id);
+    const meta = crawledMeta[id];
     const hasCrawled = crawledIds.has(id);
-    const lastSuccess = data?.fetched_at ?? (hasCrawled ? "unknown" : null);
-
-    let stationCount: number | null = null;
-    let bikeCount: number | null = null;
-    let lat: number | null = null;
-    let lon: number | null = null;
-
-    if (data) {
-      const stations = data.station_information?.data?.stations;
-      stationCount = stations?.length ?? 0;
-      bikeCount = (data.free_bike_status?.data?.bikes ?? []).length;
-
-      if (stations && stations.length > 0) {
-        let sumLat = 0, sumLon = 0, count = 0;
-        for (const s of stations) {
-          const sLat = Number(s.lat);
-          const sLon = Number(s.lon);
-          if (isFinite(sLat) && isFinite(sLon)) {
-            sumLat += sLat;
-            sumLon += sLon;
-            count++;
-          }
-        }
-        if (count > 0) {
-          lat = sumLat / count;
-          lon = sumLon / count;
-        }
-      }
-    }
 
     systems.push({
       system_id: id,
       name: cat.name ?? id,
       location: cat.location ?? "",
       country_code: cat.country_code ?? "",
-      lat,
-      lon,
-      last_success_at: lastSuccess === "unknown" ? null : lastSuccess,
-      last_success_age: data?.fetched_at ? timeAgo(data.fetched_at) : (hasCrawled ? "crawled" : null),
+      lat: meta?.centroid?.lat ?? null,
+      lon: meta?.centroid?.lon ?? null,
+      last_success_at: meta?.fetched_at ?? null,
+      last_success_age: meta?.fetched_at ? timeAgo(meta.fetched_at) : (hasCrawled ? "crawled" : null),
       last_failure_at: null,
       last_failure_age: null,
-      station_count: stationCount,
-      bike_count: bikeCount,
+      station_count: meta?.station_count ?? null,
+      bike_count: meta?.bike_count ?? null,
       consecutive_fails: 0,
       enabled: true,
     });
@@ -1034,12 +963,12 @@ async function handleTileDetail(
   }
   const tileMeta = JSON.parse(metaRaw) as TileMeta;
 
-  // Load cohorts, tile existence, and system-meta ages in parallel
+  // Load cohorts, tile existence, and all-system-meta in parallel
   const systemIds = tileMeta.systems.map((s) => s.system_id);
-  const [cohortsRaw, tileExists, ...metaResults] = await Promise.all([
+  const [cohortsRaw, tileExists, allMetaRaw] = await Promise.all([
     kv.get(KV_TILE_COHORTS),
     kv.get(kvTileKey(boxId), { type: "arrayBuffer" }).then((v) => v !== null),
-    ...systemIds.map((id) => kv.get(kvSystemMetaKey(id))),
+    kv.get("all-system-meta"),
   ]);
 
   const cohorts: TileCohortMap = cohortsRaw ? JSON.parse(cohortsRaw) : {};
@@ -1066,18 +995,18 @@ async function handleTileDetail(
     }
   }
 
-  // Build station ages from lightweight system-meta (not full station data)
+  // Build station ages from consolidated all-system-meta blob (1 KV read instead of N)
+  const allMeta: Record<string, SystemMeta> = allMetaRaw
+    ? (() => { try { return JSON.parse(allMetaRaw) as Record<string, SystemMeta>; } catch { return {}; } })()
+    : {};
   const stationAges = new Map<string, { fetched_at: string | null; age: string | null }>();
-  for (let i = 0; i < systemIds.length; i++) {
-    const raw = metaResults[i];
-    if (raw) {
-      const meta = JSON.parse(raw as string) as SystemMeta;
-      if (meta.fetched_at) {
-        stationAges.set(systemIds[i]!, {
-          fetched_at: meta.fetched_at,
-          age: timeAgo(meta.fetched_at),
-        });
-      }
+  for (const sysId of systemIds) {
+    const meta = allMeta[sysId];
+    if (meta?.fetched_at) {
+      stationAges.set(sysId, {
+        fetched_at: meta.fetched_at,
+        age: timeAgo(meta.fetched_at),
+      });
     }
   }
 
@@ -1188,27 +1117,14 @@ async function handleTilesStatus(env: Env, url: URL, request: Request): Promise<
     }
   }
 
-  // Read lightweight system-meta for ages (~150 bytes each vs 10-500KB for full station data).
-  // Pick one representative system per tile to stay well under 1000 subrequest limit.
-  // (274 tiles + 274 metas + 3 list/get = ~551 reads, vs 1209 if we read all systems)
-  const representativeIds = new Set<string>();
-  for (const meta of allTileMetas) {
-    if (meta.systems.length > 0) representativeIds.add(meta.systems[0]!.system_id);
-  }
-
+  // Read all-system-meta blob (1 KV read instead of N individual system-meta reads)
+  const allMetaRaw = await kv.get("all-system-meta");
+  const allMeta: Record<string, SystemMeta> = allMetaRaw
+    ? (() => { try { return JSON.parse(allMetaRaw) as Record<string, SystemMeta>; } catch { return {}; } })()
+    : {};
   const stationAges = new Map<string, string>(); // system_id → fetched_at
-  const systemIds = [...representativeIds];
-  for (let i = 0; i < systemIds.length; i += BATCH) {
-    const batch = systemIds.slice(i, i + BATCH);
-    const results = await Promise.all(
-      batch.map((id) => kv.get(kvSystemMetaKey(id))),
-    );
-    for (let j = 0; j < batch.length; j++) {
-      if (results[j]) {
-        const meta = JSON.parse(results[j]!) as SystemMeta;
-        if (meta.fetched_at) stationAges.set(batch[j]!, meta.fetched_at);
-      }
-    }
+  for (const [id, meta] of Object.entries(allMeta)) {
+    if (meta.fetched_at) stationAges.set(id, meta.fetched_at);
   }
 
   // Compute next crawl minute for each cohort
@@ -1428,8 +1344,8 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
-    if (event.cron === "0 3 * * *") {
-      // Daily: refresh catalog, probe dead systems, then replan
+    if (event.cron === "0 */6 * * *") {
+      // Every 6 hours: refresh catalog, probe dead systems, replan + recompute meta
       ctx.waitUntil(
         (async () => {
           const catalog = await refreshCatalog(env.GBFS_KV);

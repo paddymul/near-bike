@@ -26,6 +26,6 @@ dead_letter_queue = "cb-dlq-v3"
 
 [triggers]
 crons = [
-  "* * * * *",     # Every minute: modulo enqueue (minute % 5 → ~30 tiles)
-  "0 3 * * *",     # Daily at 03:00 UTC: refresh catalog + replan
+  "* * * * *",       # Every minute: modulo enqueue (minute % 15 → ~10 tiles)
+  "0 */6 * * *",     # Every 6 hours: refresh catalog + probe dead + replan + meta
 ]

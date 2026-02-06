@@ -3,19 +3,23 @@
  *
  * Each queue message = one tile to crawl. The handler:
  *   1. Reads tile-meta:{boxId} for the self-contained crawl manifest
- *   2. For each system in the tile:
- *        - Reads cached station data from KV (for incremental fetch)
- *        - Fetches GBFS data (full or availability-only)
- *        - Writes updated station data back to KV
- *   3. Builds a KDBush tile from all fetched station data
- *   4. Writes the binary tile to KV
- *   5. Updates tile-meta to track per-system failure counts.
+ *   2. Reads tile-cache:{boxId} — a single blob of all cached SystemStationData
+ *   3. For shared systems only: reads station:{systemId} individually
+ *   4. Fetches GBFS data for each system (full or availability-only)
+ *      - Shared systems with recent data (<5 min) are skipped (freshness skip)
+ *   5. Writes tile-cache:{boxId} — one KV write for all non-shared systems
+ *   6. For shared systems: writes station:{systemId} individually
+ *   7. Builds a KDBush tile from all fetched station data
+ *   8. Writes the binary tile to KV
+ *   9. Updates tile-meta to track per-system failure counts.
  *      Systems that fail DEAD_THRESHOLD consecutive times are stripped
  *      from the manifest and recorded in the dead-systems KV set.
  *
  * Each tile is fully independent — no shared blobs, no contention.
  *
- * KV ops per tile: (1 + N) reads, (N + 1) writes (N = systems in tile)
+ * KV ops per tile: ~4 (constant) + 2S for shared systems (S typically 0-2)
+ *   tile-meta read + tile-cache read + tile-cache write + tile write = 4
+ *   + S station reads + S station writes (shared systems only)
  *   + 1 tile-meta write when fail counts change
  *   + 1 dead-systems read/write when a system crosses the threshold (rare)
  */
@@ -26,12 +30,11 @@ import {
   stationDataToAvailabilityInput,
 } from "../src/lib/fetch-availability.js";
 import { extractPoints, buildTile } from "../src/lib/geo-tile.js";
-import { computeSystemMeta } from "../src/lib/box-assign-meta.js";
 import {
   kvTileMetaKey,
   kvStationKey,
-  kvSystemMetaKey,
   kvTileKey,
+  kvTileCacheKey,
   type TileMeta,
   type TileSystemInfo,
 } from "../src/lib/tile-scheduling.js";
@@ -52,6 +55,12 @@ export interface TileCrawlEnv {
   GBFS_KV: KVNamespace;
 }
 
+/** Bundled cache of all non-shared system data for a tile. */
+export type TileCache = Record<string, SystemStationData>;
+
+/** Max age (ms) for freshness skip on shared systems. */
+const FRESHNESS_SKIP_MS = 5 * 60 * 1000; // 5 minutes
+
 // ── Main handler ─────────────────────────────────────────────────────
 
 /**
@@ -67,55 +76,139 @@ export async function handleTileCrawl(
   systems_fetched: number;
   systems_failed: number;
   systems_dead: number;
+  systems_skipped: number;
   points: number;
 }> {
-  // Step 1: Read tile metadata (1 KV read)
-  const metaRaw = await env.GBFS_KV.get(kvTileMetaKey(boxId));
+  // Step 1: Read tile metadata + tile cache in parallel
+  const [metaRaw, tileCacheRaw] = await Promise.all([
+    env.GBFS_KV.get(kvTileMetaKey(boxId)),
+    env.GBFS_KV.get(kvTileCacheKey(boxId)),
+  ]);
+
   if (!metaRaw) {
-    return { boxId, systems_fetched: 0, systems_failed: 0, systems_dead: 0, points: 0 };
+    return { boxId, systems_fetched: 0, systems_failed: 0, systems_dead: 0, systems_skipped: 0, points: 0 };
   }
 
   const tileMeta = JSON.parse(metaRaw) as TileMeta;
 
-  // Step 2: Fetch each system's station data
-  // Cap at 100 systems per invocation to stay within the 1,000 subrequest
-  // limit (~6 subrequests per system: 1 KV read + 2-4 HTTP + 1 KV write).
+  // Parse tile cache (bundled SystemStationData for non-shared systems)
+  let tileCache: TileCache = {};
+  if (tileCacheRaw) {
+    try {
+      tileCache = JSON.parse(tileCacheRaw) as TileCache;
+    } catch {
+      // Invalid cache — start fresh
+    }
+  }
+
+  // Step 2: Identify shared vs local systems
   const MAX_SYSTEMS = 100;
   const systems = tileMeta.systems.slice(0, MAX_SYSTEMS);
+  const sharedSystems = systems.filter((s) => s.shared);
+  const localSystems = systems.filter((s) => !s.shared);
 
+  // Step 3: Read shared systems' station data from individual KV keys
+  const sharedCache = new Map<string, SystemStationData>();
+  if (sharedSystems.length > 0) {
+    const sharedResults = await Promise.all(
+      sharedSystems.map((s) => env.GBFS_KV.get(kvStationKey(s.system_id))),
+    );
+    for (let i = 0; i < sharedSystems.length; i++) {
+      if (sharedResults[i]) {
+        try {
+          sharedCache.set(
+            sharedSystems[i]!.system_id,
+            JSON.parse(sharedResults[i]!) as SystemStationData,
+          );
+        } catch {
+          // Invalid — treat as uncached
+        }
+      }
+    }
+  }
+
+  // Step 4: Fetch each system's data
   const allPoints: StationPoint[] = [];
   let fetched = 0;
   let failed = 0;
-
-  // Track per-system outcomes for fail-count bookkeeping
+  let skipped = 0;
   const outcomes = new Map<string, "success" | "fail">();
+  const updatedTileCache: TileCache = {};
+  const sharedToWrite: { systemId: string; data: SystemStationData }[] = [];
 
   for (const sys of systems) {
+    const isShared = sys.shared === true;
+    const cached = isShared
+      ? sharedCache.get(sys.system_id) ?? null
+      : tileCache[sys.system_id] ?? null;
+
     try {
-      const stationData = await fetchSystem(sys, env);
+      // Freshness skip for shared systems: if data is <5 min old, reuse as-is
+      if (isShared && cached && isFresh(cached.fetched_at)) {
+        const points = extractPoints(cached);
+        allPoints.push(...points);
+        skipped++;
+        outcomes.set(sys.system_id, "success");
+        // Don't update the cache — it's already fresh
+        continue;
+      }
+
+      const stationData = await fetchSystemData(sys, cached);
       if (stationData) {
         const points = extractPoints(stationData);
         allPoints.push(...points);
         fetched++;
         outcomes.set(sys.system_id, "success");
+
+        if (isShared) {
+          sharedToWrite.push({ systemId: sys.system_id, data: stationData });
+        } else {
+          updatedTileCache[sys.system_id] = stationData;
+        }
       } else {
         failed++;
         outcomes.set(sys.system_id, "fail");
+        // Preserve old cached data in tile-cache for failed local systems
+        if (!isShared && cached) {
+          updatedTileCache[sys.system_id] = cached;
+        }
       }
     } catch {
       failed++;
       outcomes.set(sys.system_id, "fail");
+      if (!isShared && cached) {
+        updatedTileCache[sys.system_id] = cached;
+      }
     }
   }
 
-  // Step 3: Build and write tile (even if some systems failed,
-  // build from whatever we have)
+  // Step 5: Write tile-cache (one KV write for all local systems)
+  if (Object.keys(updatedTileCache).length > 0 || localSystems.length > 0) {
+    await env.GBFS_KV.put(
+      kvTileCacheKey(boxId),
+      JSON.stringify(updatedTileCache),
+      { expirationTtl: 86400 },
+    );
+  }
+
+  // Step 6: Write shared systems' station data individually
+  if (sharedToWrite.length > 0) {
+    await Promise.all(
+      sharedToWrite.map(({ systemId, data }) =>
+        env.GBFS_KV.put(kvStationKey(systemId), JSON.stringify(data), {
+          expirationTtl: 86400,
+        }),
+      ),
+    );
+  }
+
+  // Step 7: Build and write query tile
   if (allPoints.length > 0) {
     const tileBuffer = buildTile(allPoints);
     await env.GBFS_KV.put(kvTileKey(boxId), tileBuffer);
   }
 
-  // Step 4: Update tile-meta with fail counts — strip dead systems
+  // Step 8: Update tile-meta with fail counts — strip dead systems
   const { updatedSystems, deadSystemIds } = updateFailCounts(systems, outcomes);
 
   const metaChanged =
@@ -130,8 +223,7 @@ export async function handleTileCrawl(
     await env.GBFS_KV.put(kvTileMetaKey(boxId), JSON.stringify(updatedMeta));
   }
 
-  // Step 5: Record newly-dead systems in the dead-systems KV set.
-  // This only fires when a system crosses the threshold (rare, ~once per system).
+  // Step 9: Record newly-dead systems in the dead-systems KV set.
   if (deadSystemIds.length > 0) {
     const deadMap = await getDeadSystems(env.GBFS_KV);
     const now = new Date().toISOString();
@@ -148,8 +240,17 @@ export async function handleTileCrawl(
     systems_fetched: fetched,
     systems_failed: failed,
     systems_dead: deadSystemIds.length,
+    systems_skipped: skipped,
     points: allPoints.length,
   };
+}
+
+// ── Freshness check ─────────────────────────────────────────────────
+
+/** Returns true if fetched_at is less than FRESHNESS_SKIP_MS old. */
+function isFresh(fetchedAt: string): boolean {
+  const age = Date.now() - new Date(fetchedAt).getTime();
+  return age < FRESHNESS_SKIP_MS;
 }
 
 // ── Fail-count bookkeeping ───────────────────────────────────────────
@@ -162,7 +263,7 @@ export async function handleTileCrawl(
  * - Systems reaching DEAD_THRESHOLD: stripped from the returned array
  *   and their IDs collected in deadSystemIds.
  */
-function updateFailCounts(
+export function updateFailCounts(
   systems: TileSystemInfo[],
   outcomes: Map<string, "success" | "fail">,
 ): { updatedSystems: TileSystemInfo[]; deadSystemIds: string[] } {
@@ -193,22 +294,19 @@ function updateFailCounts(
 // ── Per-system fetch ─────────────────────────────────────────────────
 
 /**
- * Fetch one system's GBFS data and update the KV cache.
+ * Fetch one system's GBFS data.
  *
  * Uses incremental fetch if we have cached station data (2 HTTP requests),
  * otherwise does a full fetch (4 HTTP requests).
  *
+ * No KV reads or writes — caller manages caching.
+ *
  * @returns The station data, or null on total failure
  */
-async function fetchSystem(
+async function fetchSystemData(
   sys: TileSystemInfo,
-  env: TileCrawlEnv,
+  cached: SystemStationData | null,
 ): Promise<SystemStationData | null> {
-  const stationKey = kvStationKey(sys.system_id);
-
-  // Read cached station data (1 KV read)
-  const cachedRaw = await env.GBFS_KV.get(stationKey);
-
   // Build a minimal GbfsSystem for the fetch functions
   const gbfsSystem: GbfsSystem = {
     system_id: sys.system_id,
@@ -225,12 +323,11 @@ async function fetchSystem(
 
   let stationData: SystemStationData;
 
-  if (!cachedRaw) {
+  if (!cached) {
     // First fetch: full station data pull (4 HTTP requests)
     stationData = await fetchStationData(gbfsSystem);
   } else {
     // Incremental: re-fetch availability only (2 HTTP requests)
-    const cached = JSON.parse(cachedRaw) as SystemStationData;
     const input = stationDataToAvailabilityInput(cached);
     const avail = await fetchAvailability(input);
 
@@ -250,20 +347,6 @@ async function fetchSystem(
     !stationData.free_bike_status
   ) {
     return null;
-  }
-
-  // Write station data to KV (24h TTL as safety net) — 1 KV write
-  await env.GBFS_KV.put(stationKey, JSON.stringify(stationData), {
-    expirationTtl: 86400,
-  });
-
-  // Write lightweight system-meta for the planner (1 KV write, ~200 bytes)
-  // This avoids the planner needing to read full station data for all systems.
-  const meta = computeSystemMeta(stationData);
-  if (meta) {
-    await env.GBFS_KV.put(kvSystemMetaKey(sys.system_id), JSON.stringify(meta), {
-      expirationTtl: 86400,
-    });
   }
 
   return stationData;

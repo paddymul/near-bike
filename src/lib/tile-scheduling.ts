@@ -24,6 +24,8 @@ export interface TileSystemInfo {
   country_code: string;
   /** Consecutive complete-failure count. Omitted (or 0) when healthy. */
   fails?: number;
+  /** System appears in multiple tiles (split system). Uses station:{id} cache instead of tile-cache. */
+  shared?: boolean;
 }
 
 /** Self-contained crawl manifest for one tile, stored at tile-meta:{boxId}. */
@@ -67,6 +69,12 @@ export function kvSystemMetaKey(systemId: string): string {
 
 export function kvTileKey(boxId: string): string {
   return `${KV_TILE_PREFIX}${boxId}`;
+}
+
+export const KV_TILE_CACHE_PREFIX = "tile-cache:";
+
+export function kvTileCacheKey(boxId: string): string {
+  return `${KV_TILE_CACHE_PREFIX}${boxId}`;
 }
 
 // ── Cohort assignment ────────────────────────────────────────────────
