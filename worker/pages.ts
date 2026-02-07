@@ -11,6 +11,7 @@ import {
   useImperial,
   languageSwitcherHtml,
 } from "./i18n.js";
+import { FAMOUS_LOCATIONS, type FamousLocation } from "./famous-locations.js";
 
 // ── Shared ──────────────────────────────────────────────────────────
 
@@ -52,46 +53,213 @@ function esc(s: string): string {
 export function landingPageHtml(locale: Locale, url: URL): string {
   const s = t(locale);
   const langParam = locale !== "en" ? `&lang=${locale}` : "";
+
+  // Serialize all famous locations for client-side JS
+  const locationsJson = JSON.stringify(FAMOUS_LOCATIONS);
+
   return `<!DOCTYPE html>
 <html lang="${locale}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${esc(s.title)}</title>
-  <style>${CSS}</style>
+  <style>${CSS}
+  #preprompt { max-width: 500px; }
+  #preprompt p { line-height: 1.5; color: #444; }
+  #find-btn {
+    display: inline-block; margin-top: 0.75rem; padding: 0.75rem 1.5rem;
+    font-size: 1.1rem; font-weight: 600; color: #fff; background: #0066cc;
+    border: none; border-radius: 6px; cursor: pointer;
+  }
+  #find-btn:hover { background: #0055aa; }
+  #find-btn:disabled { background: #999; cursor: default; }
+  #inapp-warning {
+    display: none; background: #fff8e1; border: 1px solid #ffe082;
+    border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1rem; line-height: 1.5;
+  }
+  #inapp-warning strong { display: block; margin-bottom: 0.25rem; }
+  #error-section { display: none; }
+  #error-section p { margin-bottom: 0.75rem; line-height: 1.5; }
+  #error-section a { color: #0066cc; }
+  #error-msg { background: #fff0f0; border: 1px solid #fcc; border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1rem; }
+  #retry-btn {
+    display: none; padding: 0.5rem 1rem; font-size: 0.95rem;
+    color: #fff; background: #0066cc; border: none; border-radius: 4px; cursor: pointer;
+    margin-bottom: 1rem;
+  }
+  #retry-btn:hover { background: #0055aa; }
+  #locations-table { margin-top: 1rem; }
+  #shuffle-btn { margin-top: 1rem; padding: 0.5rem 1rem; cursor: pointer; }
+  </style>
 </head>
 <body style="position:relative">
   ${languageSwitcherHtml(locale, url)}
   <main>
     <h1>${esc(s.title)}</h1>
-    <p id="status">${esc(s.requesting_location)}</p>
-    <form id="manual" style="display:none" action="/nearby" method="GET">
-      ${langParam ? `<input type="hidden" name="lang" value="${locale}">` : ""}
-      <label>${esc(s.lat_label)} <input name="lat" type="number" step="any" required></label>
-      <label>${esc(s.lon_label)} <input name="lon" type="number" step="any" required></label>
-      <button type="submit">${esc(s.search)}</button>
-    </form>
+
+    <div id="preprompt">
+      <div id="inapp-warning">
+        <strong>${esc(s.inapp_warning)}</strong>
+        ${esc(s.inapp_instructions)}
+      </div>
+      <p>${esc(s.preprompt_intro)}</p>
+      <button id="find-btn" type="button">${esc(s.find_bikes_btn)}</button>
+    </div>
+
+    <div id="error-section">
+      <p id="error-msg"></p>
+      <button id="retry-btn" type="button">${esc(s.err_try_again)}</button>
+      <p>${esc(s.err_fallback_intro)}</p>
+      <table id="locations-table">
+        <thead>
+          <tr>
+            <th>Location</th>
+            <th>City</th>
+            <th>Info</th>
+          </tr>
+        </thead>
+        <tbody id="locations-body"></tbody>
+      </table>
+      <button id="shuffle-btn" type="button">Show Different Locations</button>
+    </div>
   </main>
   <script>
-    var status = document.getElementById('status');
-    var manual = document.getElementById('manual');
-    if (!navigator.geolocation) {
-      status.textContent = ${JSON.stringify(s.geolocation_unsupported)};
-      manual.style.display = '';
-    } else {
-      navigator.geolocation.getCurrentPosition(
-        function(pos) {
-          var lat = pos.coords.latitude.toFixed(6);
-          var lon = pos.coords.longitude.toFixed(6);
-          window.location.href = '/nearby?lat=' + lat + '&lon=' + lon + '${langParam}';
-        },
-        function() {
-          status.textContent = ${JSON.stringify(s.location_denied)};
-          manual.style.display = '';
-        },
-        { enableHighAccuracy: false, timeout: 10000 }
-      );
+    var allLocations = ${locationsJson};
+    var langParam = '${langParam}';
+    var STR = {
+      locating: ${JSON.stringify(s.locating_status)},
+      still_locating: ${JSON.stringify(s.still_locating_status)},
+      no_geo: ${JSON.stringify(s.geolocation_unsupported)},
+      err_denied: ${JSON.stringify(s.err_permission_denied)},
+      err_timeout: ${JSON.stringify(s.err_timeout)},
+      err_unavail: ${JSON.stringify(s.err_position_unavailable)}
+    };
+
+    // ── In-app browser detection ──
+    (function() {
+      var ua = navigator.userAgent || '';
+      var inApp = /FBAN|FBAV|Instagram|Twitter|Line\\/|WhatsApp|Snapchat|LinkedIn|Pinterest|TikTok|Telegram|wv\\)/i.test(ua);
+      if (inApp) {
+        document.getElementById('inapp-warning').style.display = 'block';
+      }
+    })();
+
+    // ── Famous locations (fallback) ──
+    function shuffle(arr) {
+      for (var i = arr.length - 1; i > 0; i--) {
+        var j = Math.floor(Math.random() * (i + 1));
+        var temp = arr[i]; arr[i] = arr[j]; arr[j] = temp;
+      }
+      return arr;
     }
+
+    function displayLocations() {
+      var shuffled = shuffle(allLocations.slice());
+      var selected = shuffled.slice(0, 10);
+      var tbody = document.getElementById('locations-body');
+      tbody.innerHTML = '';
+      for (var i = 0; i < selected.length; i++) {
+        var loc = selected[i];
+        var tr = document.createElement('tr');
+        var td1 = document.createElement('td');
+        var a = document.createElement('a');
+        a.href = '/nearby?lat=' + loc.lat.toFixed(6) + '&lon=' + loc.lon.toFixed(6) + langParam;
+        a.textContent = loc.name;
+        td1.appendChild(a);
+        var td2 = document.createElement('td');
+        td2.textContent = loc.city;
+        var td3 = document.createElement('td');
+        var wikiLink = document.createElement('a');
+        wikiLink.href = loc.wiki;
+        wikiLink.textContent = 'Wikipedia';
+        wikiLink.target = '_blank';
+        wikiLink.rel = 'noopener';
+        td3.appendChild(wikiLink);
+        tr.appendChild(td1);
+        tr.appendChild(td2);
+        tr.appendChild(td3);
+        tbody.appendChild(tr);
+      }
+    }
+
+    // ── Error display ──
+    function showError(msg, allowRetry) {
+      document.getElementById('preprompt').style.display = 'none';
+      document.getElementById('error-msg').textContent = msg;
+      document.getElementById('error-section').style.display = 'block';
+      document.getElementById('retry-btn').style.display = allowRetry ? 'inline-block' : 'none';
+      displayLocations();
+    }
+
+    // ── Geolocation with timeout retry ──
+    var retriedTimeout = false;
+
+    function requestLocation() {
+      var btn = document.getElementById('find-btn');
+      btn.disabled = true;
+      btn.textContent = STR.locating;
+
+      if (!navigator.geolocation) {
+        showError(STR.no_geo, false);
+        return;
+      }
+
+      navigator.geolocation.getCurrentPosition(onSuccess, onError, {
+        enableHighAccuracy: false,
+        timeout: 15000
+      });
+    }
+
+    function onSuccess(pos) {
+      var lat = pos.coords.latitude.toFixed(6);
+      var lon = pos.coords.longitude.toFixed(6);
+      window.location.href = '/nearby?lat=' + lat + '&lon=' + lon + langParam;
+    }
+
+    function onError(err) {
+      // Timeout (code 3): auto-retry once with high accuracy + longer timeout
+      if (err.code === 3 && !retriedTimeout) {
+        retriedTimeout = true;
+        var btn = document.getElementById('find-btn');
+        btn.textContent = STR.still_locating;
+        navigator.geolocation.getCurrentPosition(onSuccess, onError, {
+          enableHighAccuracy: true,
+          timeout: 30000
+        });
+        return;
+      }
+
+      var msg;
+      var allowRetry = false;
+      switch (err.code) {
+        case 1: // PERMISSION_DENIED
+          msg = STR.err_denied;
+          break;
+        case 3: // TIMEOUT (after retry)
+          msg = STR.err_timeout;
+          allowRetry = true;
+          break;
+        case 2: // POSITION_UNAVAILABLE
+        default:
+          msg = STR.err_unavail;
+          allowRetry = true;
+          break;
+      }
+      showError(msg, allowRetry);
+    }
+
+    // ── Wire up buttons ──
+    document.getElementById('find-btn').addEventListener('click', requestLocation);
+    document.getElementById('shuffle-btn').addEventListener('click', displayLocations);
+    document.getElementById('retry-btn').addEventListener('click', function() {
+      retriedTimeout = false;
+      document.getElementById('error-section').style.display = 'none';
+      document.getElementById('preprompt').style.display = 'block';
+      var btn = document.getElementById('find-btn');
+      btn.disabled = false;
+      btn.textContent = ${JSON.stringify(s.find_bikes_btn)};
+      requestLocation();
+    });
   </script>
 </body>
 </html>`;

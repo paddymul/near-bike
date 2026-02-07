@@ -37,6 +37,23 @@ export interface Translations {
   lon_label: string;
   search: string;
 
+  // Landing page — pre-prompt
+  preprompt_intro: string;
+  find_bikes_btn: string;
+  locating_status: string;
+  still_locating_status: string;
+
+  // Landing page — in-app browser warning
+  inapp_warning: string;
+  inapp_instructions: string;
+
+  // Landing page — specific error messages
+  err_permission_denied: string;
+  err_timeout: string;
+  err_position_unavailable: string;
+  err_try_again: string;
+  err_fallback_intro: string;
+
   // Nearby page
   nearby_title: string;
   results_near: string;
@@ -80,6 +97,20 @@ const en: Translations = {
   lon_label: "Lon",
   search: "Search",
 
+  preprompt_intro: "Closest Bike is designed to be as simple and quick as possible on any phone. This is the only permission we will ever ask for. No GDPR popup (because we don't track you), no other requests. Just load the site and find the closest bike really fast.",
+  find_bikes_btn: "Find Bikes Near Me",
+  locating_status: "Locating\u2026",
+  still_locating_status: "Still locating\u2026",
+
+  inapp_warning: "For best results, open this page in Safari or Chrome.",
+  inapp_instructions: "Tap the \u2026 or share menu and choose \"Open in Browser\" or \"Open in Safari/Chrome.\"",
+
+  err_permission_denied: "Location access was denied. You can fix this in your browser settings.",
+  err_timeout: "Location took too long. Tap to try again.",
+  err_position_unavailable: "Your device couldn't determine location. Check that Location Services are enabled in your phone's settings.",
+  err_try_again: "Try Again",
+  err_fallback_intro: "In the meantime, here are famous cross streets in cities around the world:",
+
   nearby_title: "Nearby Bikes",
   results_near: "results near",
   no_stations: "No stations found nearby.",
@@ -120,6 +151,20 @@ const es: Translations = {
   lon_label: "Lon",
   search: "Buscar",
 
+  preprompt_intro: "Bici Cercana esta disenada para ser lo mas simple y rapida posible en cualquier telefono. Este es el unico permiso que pediremos. Sin popup de GDPR (porque no te rastreamos), sin otras solicitudes. Solo carga el sitio y encuentra la bici mas cercana muy rapido.",
+  find_bikes_btn: "Buscar Bicis Cerca",
+  locating_status: "Localizando\u2026",
+  still_locating_status: "Aun localizando\u2026",
+
+  inapp_warning: "Para mejores resultados, abre esta pagina en Safari o Chrome.",
+  inapp_instructions: "Toca el menu \u2026 o compartir y elige \"Abrir en el navegador\" o \"Abrir en Safari/Chrome.\"",
+
+  err_permission_denied: "El acceso a la ubicacion fue denegado. Puedes corregirlo en la configuracion de tu navegador.",
+  err_timeout: "La ubicacion tardo demasiado. Toca para intentar de nuevo.",
+  err_position_unavailable: "Tu dispositivo no pudo determinar la ubicacion. Verifica que los Servicios de Ubicacion esten activados en la configuracion de tu telefono.",
+  err_try_again: "Intentar de nuevo",
+  err_fallback_intro: "Mientras tanto, aqui hay cruces famosos en ciudades del mundo:",
+
   nearby_title: "Bicis Cercanas",
   results_near: "resultados cerca de",
   no_stations: "No se encontraron estaciones cercanas.",
@@ -157,6 +202,20 @@ const fr: Translations = {
   lat_label: "Lat",
   lon_label: "Lon",
   search: "Rechercher",
+
+  preprompt_intro: "Velo le Plus Proche est concu pour etre aussi simple et rapide que possible sur n'importe quel telephone. C'est la seule permission que nous demanderons. Pas de popup RGPD (parce que nous ne vous suivons pas), pas d'autres demandes. Chargez le site et trouvez le velo le plus proche tres vite.",
+  find_bikes_btn: "Trouver des Velos",
+  locating_status: "Localisation\u2026",
+  still_locating_status: "Toujours en cours\u2026",
+
+  inapp_warning: "Pour de meilleurs resultats, ouvrez cette page dans Safari ou Chrome.",
+  inapp_instructions: "Appuyez sur le menu \u2026 ou partager et choisissez \"Ouvrir dans le navigateur\" ou \"Ouvrir dans Safari/Chrome.\"",
+
+  err_permission_denied: "L'acces a la position a ete refuse. Vous pouvez corriger cela dans les parametres de votre navigateur.",
+  err_timeout: "La localisation a pris trop de temps. Appuyez pour reessayer.",
+  err_position_unavailable: "Votre appareil n'a pas pu determiner la position. Verifiez que les Services de localisation sont actives dans les parametres de votre telephone.",
+  err_try_again: "Reessayer",
+  err_fallback_intro: "En attendant, voici des carrefours celebres dans des villes du monde :",
 
   nearby_title: "Velos a Proximite",
   results_near: "resultats pres de",
@@ -196,6 +255,20 @@ const de: Translations = {
   lon_label: "Lon",
   search: "Suchen",
 
+  preprompt_intro: "Nachstes Fahrrad ist darauf ausgelegt, auf jedem Telefon so einfach und schnell wie moglich zu sein. Dies ist die einzige Berechtigung, die wir jemals anfordern. Kein DSGVO-Popup (weil wir Sie nicht verfolgen), keine anderen Anfragen. Laden Sie die Seite und finden Sie das nachste Fahrrad blitzschnell.",
+  find_bikes_btn: "Rader in der Nahe finden",
+  locating_status: "Lokalisierung\u2026",
+  still_locating_status: "Suche noch\u2026",
+
+  inapp_warning: "Fur beste Ergebnisse offnen Sie diese Seite in Safari oder Chrome.",
+  inapp_instructions: "Tippen Sie auf das \u2026 oder Teilen-Menu und wahlen Sie \"Im Browser offnen\" oder \"In Safari/Chrome offnen.\"",
+
+  err_permission_denied: "Der Standortzugriff wurde verweigert. Sie konnen dies in Ihren Browser-Einstellungen andern.",
+  err_timeout: "Die Standortbestimmung hat zu lange gedauert. Tippen Sie, um es erneut zu versuchen.",
+  err_position_unavailable: "Ihr Gerat konnte den Standort nicht bestimmen. Prufen Sie, ob die Ortungsdienste in den Einstellungen Ihres Telefons aktiviert sind.",
+  err_try_again: "Erneut versuchen",
+  err_fallback_intro: "In der Zwischenzeit finden Sie hier beruhmte Kreuzungen in Stadten auf der ganzen Welt:",
+
   nearby_title: "Fahrrader in der Nahe",
   results_near: "Ergebnisse in der Nahe von",
   no_stations: "Keine Stationen in der Nahe gefunden.",
@@ -233,6 +306,20 @@ const nl: Translations = {
   lat_label: "Lat",
   lon_label: "Lon",
   search: "Zoeken",
+
+  preprompt_intro: "Dichtstbijzijnde Fiets is ontworpen om zo eenvoudig en snel mogelijk te zijn op elke telefoon. Dit is de enige toestemming die we ooit vragen. Geen GDPR-popup (omdat we je niet volgen), geen andere verzoeken. Laad de site en vind de dichtstbijzijnde fiets supersnel.",
+  find_bikes_btn: "Zoek Fietsen in de Buurt",
+  locating_status: "Lokaliseren\u2026",
+  still_locating_status: "Nog aan het zoeken\u2026",
+
+  inapp_warning: "Voor de beste resultaten, open deze pagina in Safari of Chrome.",
+  inapp_instructions: "Tik op het \u2026 of deelmenu en kies \"Openen in browser\" of \"Openen in Safari/Chrome.\"",
+
+  err_permission_denied: "Locatietoegang is geweigerd. U kunt dit wijzigen in uw browserinstellingen.",
+  err_timeout: "Locatiebepaling duurde te lang. Tik om opnieuw te proberen.",
+  err_position_unavailable: "Uw apparaat kon de locatie niet bepalen. Controleer of Locatieservices zijn ingeschakeld in de instellingen van uw telefoon.",
+  err_try_again: "Opnieuw proberen",
+  err_fallback_intro: "In de tussentijd zijn hier beroemde kruispunten in steden over de hele wereld:",
 
   nearby_title: "Fietsen in de Buurt",
   results_near: "resultaten in de buurt van",
@@ -272,6 +359,20 @@ const sv: Translations = {
   lon_label: "Lon",
   search: "Sok",
 
+  preprompt_intro: "Narmaste Cykel ar designad for att vara sa enkel och snabb som mojligt pa vilken telefon som helst. Detta ar det enda tillstandet vi nagonsin ber om. Ingen GDPR-popup (for vi sparar dig inte), inga andra forfragninar. Ladda sidan och hitta narmaste cykel supersnabbt.",
+  find_bikes_btn: "Hitta Cyklar Nara Mig",
+  locating_status: "Lokaliserar\u2026",
+  still_locating_status: "Soker fortfarande\u2026",
+
+  inapp_warning: "For basta resultat, oppna denna sida i Safari eller Chrome.",
+  inapp_instructions: "Tryck pa \u2026 eller delamenyn och valj \"Oppna i webblasare\" eller \"Oppna i Safari/Chrome.\"",
+
+  err_permission_denied: "Platsatkomst nekades. Du kan andra detta i webblasarens installningar.",
+  err_timeout: "Platsen tog for lang tid. Tryck for att forsoka igen.",
+  err_position_unavailable: "Din enhet kunde inte bestamma positionen. Kontrollera att Platstjanster ar aktiverade i telefonens installningar.",
+  err_try_again: "Forsok igen",
+  err_fallback_intro: "Under tiden, har ar beroemda korsningar i stader runt varlden:",
+
   nearby_title: "Cyklar i Narheten",
   results_near: "resultat nara",
   no_stations: "Inga stationer hittades i narheten.",
@@ -309,6 +410,20 @@ const no: Translations = {
   lat_label: "Lat",
   lon_label: "Lon",
   search: "Sok",
+
+  preprompt_intro: "Naermeste Sykkel er designet for a vaere sa enkel og rask som mulig pa enhver telefon. Dette er den eneste tillatelsen vi noensinne vil be om. Ingen GDPR-popup (fordi vi ikke sporer deg), ingen andre foresporsel. Bare last inn siden og finn naermeste sykkel superraskt.",
+  find_bikes_btn: "Finn Sykler Naer Meg",
+  locating_status: "Lokaliserer\u2026",
+  still_locating_status: "Soker fortsatt\u2026",
+
+  inapp_warning: "For best resultat, apne denne siden i Safari eller Chrome.",
+  inapp_instructions: "Trykk pa \u2026 eller delemenyen og velg \"Apne i nettleser\" eller \"Apne i Safari/Chrome.\"",
+
+  err_permission_denied: "Tilgang til posisjon ble avslatt. Du kan endre dette i nettleserens innstillinger.",
+  err_timeout: "Posisjonen tok for lang tid. Trykk for a prove igjen.",
+  err_position_unavailable: "Enheten din kunne ikke bestemme posisjonen. Sjekk at Stedstjenester er aktivert i telefonens innstillinger.",
+  err_try_again: "Prov igjen",
+  err_fallback_intro: "I mellomtiden, her er beroemte veikryss i byer rundt i verden:",
 
   nearby_title: "Sykler i Naerheten",
   results_near: "resultater naer",
