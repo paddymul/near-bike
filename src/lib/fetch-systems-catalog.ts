@@ -8,6 +8,7 @@
 
 import { parse } from "csv-parse/sync";
 import type { GbfsSystem, SystemsCatalog } from "../types/gbfs.js";
+import { SUPPLEMENTAL_SYSTEMS } from "./supplemental-systems.js";
 
 const SYSTEMS_CSV_URL =
   "https://raw.githubusercontent.com/MobilityData/gbfs/master/systems.csv";
@@ -56,6 +57,14 @@ export async function fetchSystemsCatalog(
     auth_type: row[8]?.trim() || null,
     auth_param_name: row[9]?.trim() || null,
   }));
+
+  // Merge supplemental systems (deduplicate by system_id)
+  const csvIds = new Set(systems.map((s) => s.system_id));
+  for (const sup of SUPPLEMENTAL_SYSTEMS) {
+    if (!csvIds.has(sup.system_id)) {
+      systems.push(sup);
+    }
+  }
 
   return {
     fetched_at: new Date().toISOString(),

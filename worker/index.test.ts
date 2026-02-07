@@ -228,7 +228,7 @@ describe("Worker", () => {
           systems_count: number;
         }>(resp);
         expect(body.ok).toBe(true);
-        expect(body.systems_count).toBe(5); // fixture has 5 systems
+        expect(body.systems_count).toBe(6); // 5 fixture + 1 supplemental
 
         // Verify it was stored in KV
         expect(kv.has("systems:catalog")).toBe(true);

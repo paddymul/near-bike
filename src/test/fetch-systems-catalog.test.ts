@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fetchSystemsCatalog } from "../lib/fetch-systems-catalog.js";
+import { SUPPLEMENTAL_SYSTEMS } from "../lib/supplemental-systems.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = resolve(__dirname, "fixtures");
@@ -27,7 +28,8 @@ describe("fetchSystemsCatalog", () => {
 
     expect(catalog.source_url).toBe("https://fake.test/systems.csv");
     expect(catalog.fetched_at).toBeTruthy();
-    expect(catalog.systems).toHaveLength(5);
+    // 5 from fixture CSV + supplemental systems
+    expect(catalog.systems).toHaveLength(5 + SUPPLEMENTAL_SYSTEMS.length);
   });
 
   it("parses all fields correctly for a basic system", async () => {
@@ -104,6 +106,39 @@ describe("fetchSystemsCatalog", () => {
       fetch: mockFetch(headerOnly),
     });
 
-    expect(catalog.systems).toHaveLength(0);
+    // Even an empty CSV gets supplemental systems merged in
+    expect(catalog.systems).toHaveLength(SUPPLEMENTAL_SYSTEMS.length);
+  });
+
+  it("merges supplemental systems into the catalog", async () => {
+    const catalog = await fetchSystemsCatalog({
+      fetch: mockFetch(fixtureCSV),
+    });
+
+    const london = catalog.systems.find(
+      (s) => s.system_id === "santander-cycles",
+    );
+    expect(london).toBeDefined();
+    expect(london!.country_code).toBe("GB");
+    expect(london!.name).toBe("Santander Cycles");
+    expect(london!.auto_discovery_url).toContain("citybik.es");
+  });
+
+  it("CSV entries take precedence over supplemental duplicates", async () => {
+    // Build a CSV that already contains a system_id from the supplemental list
+    const csvWithDupe = [
+      "Country Code,Name,Location,System ID,URL,Auto-Discovery URL,Supported Versions,Authentication Info URL,Authentication Type,Authentication Parameter Name",
+      `GB,CSV Santander,London,santander-cycles,https://example.com,https://example.com/gbfs.json,2.3,,,`,
+    ].join("\n");
+
+    const catalog = await fetchSystemsCatalog({
+      fetch: mockFetch(csvWithDupe),
+    });
+
+    const matches = catalog.systems.filter(
+      (s) => s.system_id === "santander-cycles",
+    );
+    expect(matches).toHaveLength(1);
+    expect(matches[0].name).toBe("CSV Santander"); // CSV wins
   });
 });

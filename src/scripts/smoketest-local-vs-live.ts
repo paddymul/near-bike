@@ -195,8 +195,10 @@ async function main() {
   let matched = 0;
   let mismatched = 0;
   let bothEmpty = 0;
+  let liveCloserCount = 0;
   let errors = 0;
   const mismatchDetails: string[] = [];
+  const liveCloserDetails: string[] = [];
 
   for (const { lat, lon } of points) {
     tested++;
@@ -246,17 +248,32 @@ async function main() {
       // Check if live #1 is closer than local #1 (live may have vehicles too)
       const liveCloser = liveTop.distance_km < localTop.distance_km - 0.01;
 
-      if (topDistDelta > 5) {
+      // Use relative tolerance: 5km absolute or 15% of distance, whichever is larger.
+      // This accounts for fixture staleness at extreme distances (Arctic, open ocean)
+      // where live data may have fresher/different stations.
+      const tolerance = Math.max(5, localTop.distance_km * 0.15);
+
+      // Only flag as mismatch if live is WORSE (further) than local by more than
+      // the tolerance. Live finding a closer station is expected (fresher data).
+      if (topDistDelta > tolerance && !liveCloser) {
         queryOk = false;
         queryDiffs.push(
           `TOP-1 DIST: local=${localTop.system_id} @ ${localTop.distance_km.toFixed(2)}km, ` +
-            `live=${liveTop.system_id} @ ${liveTop.distance_km.toFixed(2)}km (delta=${topDistDelta.toFixed(2)}km)`,
+            `live=${liveTop.system_id} @ ${liveTop.distance_km.toFixed(2)}km (delta=${topDistDelta.toFixed(2)}km, tol=${tolerance.toFixed(1)}km)`,
         );
-      } else if (!localTopInLive && !liveCloser && topDistDelta > 1) {
+      } else if (!localTopInLive && !liveCloser && topDistDelta > tolerance) {
         queryOk = false;
         queryDiffs.push(
           `TOP-1 MISSING: local #1 [${localTop.system_id} @ ${localTop.distance_km.toFixed(2)}km] ` +
-            `not found in live top-${k}; live #1 = [${liveTop.system_id} @ ${liveTop.distance_km.toFixed(2)}km]`,
+            `not found in live top-${k}; live #1 = [${liveTop.system_id} @ ${liveTop.distance_km.toFixed(2)}km] (delta=${topDistDelta.toFixed(2)}km, tol=${tolerance.toFixed(1)}km)`,
+        );
+      }
+
+      // Track cases where live found a closer station (informational, not a failure)
+      if (liveCloser && topDistDelta > 5) {
+        liveCloserCount++;
+        liveCloserDetails.push(
+          `  (${lat.toFixed(4)}, ${lon.toFixed(4)}): live=${liveTop.system_id} @ ${liveTop.distance_km.toFixed(2)}km vs local=${localTop.system_id} @ ${localTop.distance_km.toFixed(2)}km (live closer by ${topDistDelta.toFixed(1)}km)`,
         );
       }
     } else if (localResults.length > 0 && liveStations.length === 0) {
@@ -280,13 +297,21 @@ async function main() {
   console.log("\n\n" + "=".repeat(72));
   console.log(`  Tested:     ${tested}`);
   console.log(`  Matched:    ${matched}  (${bothEmpty} both-empty)`);
-  console.log(`  Mismatched: ${mismatched}`);
+  console.log(`  Mismatched: ${mismatched}  (live returned worse results)`);
+  console.log(`  Live closer: ${liveCloserCount}  (live has fresher data, not a bug)`);
   console.log(`  Errors:     ${errors}  (live endpoint failures)`);
   console.log("=".repeat(72));
 
   if (mismatchDetails.length > 0) {
     console.log(`\nMismatch details (${mismatchDetails.length}):\n`);
     for (const line of mismatchDetails) {
+      console.log(line);
+    }
+  }
+
+  if (liveCloserDetails.length > 0) {
+    console.log(`\nLive found closer stations (${liveCloserDetails.length}, informational):\n`);
+    for (const line of liveCloserDetails) {
       console.log(line);
     }
   }

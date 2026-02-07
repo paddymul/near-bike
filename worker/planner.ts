@@ -331,7 +331,14 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
   // Step 8: Compute all-system-meta from tile-cache + shared station keys.
   // This replaces per-crawl system-meta writes — the planner is the single
   // writer of the all-system-meta blob.
-  await computeAndWriteAllSystemMeta(kv, allBoxIds, sharedSystemIds);
+  //
+  // Optimization: if we already have a recent all-system-meta blob, reuse
+  // it and only scan uncrawled tiles for new entries. This avoids reading
+  // ALL tile-cache blobs (which can exceed CPU time limits at scale).
+  const existingMeta = metas.length > 0
+    ? Object.fromEntries(metas.map((m) => [m.system_id, m]))
+    : null;
+  await computeAndWriteAllSystemMeta(kv, allBoxIds, sharedSystemIds, existingMeta);
 
   return {
     total_boxes: allBoxIds.length,
@@ -348,19 +355,32 @@ export async function runPlanner(env: PlannerEnv): Promise<PlannerResult> {
  * for each system, and write a consolidated all-system-meta blob.
  *
  * This runs 4x/day as part of the planner — no per-crawl meta writes needed.
+ *
+ * Optimization: if existingMeta is provided (from a previous all-system-meta
+ * blob), reuse it and only scan uncrawled tiles for new entries. This avoids
+ * reading ALL tile-cache blobs which can exceed CPU time limits at scale.
  */
 async function computeAndWriteAllSystemMeta(
   kv: KVNamespace,
   allBoxIds: string[],
   sharedSystemIds: Set<string>,
+  existingMeta: Record<string, SystemMeta> | null,
 ): Promise<void> {
   const BATCH = 50;
-  const allMeta: Record<string, SystemMeta> = {};
-  const seen = new Set<string>();
+  const allMeta: Record<string, SystemMeta> = existingMeta
+    ? { ...existingMeta }
+    : {};
+  const seen = new Set<string>(Object.keys(allMeta));
+
+  // If we already have meta, only scan uncrawled tiles for new entries.
+  // Otherwise scan all tiles (cold-start / migration path).
+  const tilesToScan = existingMeta
+    ? allBoxIds.filter((id) => id.startsWith("uncrawled-") || id.startsWith("init-"))
+    : allBoxIds;
 
   // Read tile-cache keys in batches and extract SystemStationData for each system
-  for (let i = 0; i < allBoxIds.length; i += BATCH) {
-    const batch = allBoxIds.slice(i, i + BATCH);
+  for (let i = 0; i < tilesToScan.length; i += BATCH) {
+    const batch = tilesToScan.slice(i, i + BATCH);
     const results = await Promise.all(
       batch.map((boxId) => kv.get(kvTileCacheKey(boxId))),
     );
