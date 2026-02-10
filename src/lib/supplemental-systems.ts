@@ -47,17 +47,7 @@ export const SUPPLEMENTAL_SYSTEMS: GbfsSystem[] = [
     auth_type: null,
     auth_param_name: null,
   },
-  {
-    country_code: "JP",
-    name: "HELLO CYCLING",
-    location: "Japan (nationwide)",
-    system_id: "hellocycling-japan",
-    url: "https://www.hellocycling.jp/",
-    auto_discovery_url:
-      "https://api-public.odpt.org/api/v4/gbfs/hellocycling/gbfs.json",
-    supported_versions: ["2.3"],
-    auth_info_url: null,
-    auth_type: null,
-    auth_param_name: null,
-  },
+  // NOTE: hellocycling-japan was removed - it was a duplicate of the
+  // 'hellocycling' system already in MobilityData's systems.csv.
+  // Both used the same GBFS URL. See SYSTEMS-NOTES.md for details.
 ];
